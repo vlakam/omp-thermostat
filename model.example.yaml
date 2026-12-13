@@ -1,0 +1,81 @@
+# Example `models.yml` provider block for omp-thermostat: two sampling
+# profiles of one model family served by an OpenAI-compatible server.
+#
+# Server-side requirements:
+#   - both model ids below must be accepted by <baseUrl>/chat/completions.
+#     On Strata they are aliases of the same weights (qwen4-reasoning and
+#     qwen4-fast both dispatch to the canonical qwen4-35b-a3b-ud-q4_k_xl);
+#     on other servers, map the ids to whatever aliases your engine serves.
+#   - the non-reasoning entry pins thinking off on the wire through
+#     compat.extraBody.chat_template_kwargs (verified against Strata:
+#     enable_thinking: false is honored and wins over thinking: true).
+#     Drop that block if your server does not honor it.
+#
+# Only temperature, top_p, top_k and seed are injected into requests;
+# the penalty/min_p keys below are documentation of the profile and are
+# never sent (see README "Configuration").
+#
+# Paste under `providers:` in ~/.omp/agent/models.yml.
+
+providers:
+  myprovider:
+    baseUrl: http://127.0.0.1:8000/v1
+    apiKey: change-me
+    api: openai-completions
+    models:
+      # Reasoning profile: thinking selectable, thinking-mode sampling.
+      - id: qwen4-reasoning
+        name: My Model reasoning (local)
+        reasoning: true
+        input: [ text, image ]
+        contextWindow: 131072
+        maxTokens: 16384
+        thinking:
+          mode: effort
+          efforts: [ low, high, xhigh ]
+          defaultLevel: low
+          requiresEffort: false
+        compat:
+          supportsDeveloperRole: false
+          supportsReasoningEffort: true
+          thinkingFormat: chat-template
+          reasoningDisableMode: chat-template-thinking-false
+          samplingParameters: [temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty]
+        sampling:
+          temperature: 1.0
+          top_p: 0.95
+          top_k: 20
+          min_p: 0.0
+          presence_penalty: 0.0
+          repetition_penalty: 1.0
+
+      # Non-reasoning profile: same weights, thinking pinned off on the
+      # wire, non-thinking-mode sampling.
+      - id: qwen4-fast
+        name: My Model non-reasoning (local)
+        reasoning: true
+        input: [ text, image ]
+        contextWindow: 131072
+        maxTokens: 16384
+        thinking:
+          mode: effort
+          efforts: [ minimal ]
+          defaultLevel: minimal
+          requiresEffort: false
+        compat:
+          supportsDeveloperRole: false
+          supportsReasoningEffort: true
+          thinkingFormat: chat-template
+          reasoningDisableMode: chat-template-thinking-false
+          extraBody:
+            chat_template_kwargs:
+              enable_thinking: false
+              thinking: false
+          samplingParameters: [temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty]
+        sampling:
+          temperature: 0.7
+          top_p: 0.80
+          top_k: 20
+          min_p: 0.0
+          presence_penalty: 1.5
+          repetition_penalty: 1.0

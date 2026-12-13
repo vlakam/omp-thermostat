@@ -1,0 +1,33 @@
+{
+	"name": "omp-thermostat",
+	"version": "0.1.0",
+	"description": "Per-model sampling parameter overrides for oh-my-pi (omp): provider-agnostic, persisted in models.yml",
+	"type": "module",
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/vlakam/omp-thermostat.git"
+	},
+	"homepage": "https://github.com/vlakam/omp-thermostat#readme",
+	"bugs": {
+		"url": "https://github.com/vlakam/omp-thermostat/issues"
+	},
+	"keywords": [
+		"omp",
+		"oh-my-pi",
+		"extension",
+		"sampling",
+		"temperature",
+		"top-p",
+		"llm"
+	],
+	"omp": {
+		"extensions": ["./index.ts"]
+	},
+	"scripts": {
+		"test": "bun test"
+	},
+	"dependencies": {
+		"yaml": "^2.8.0"
+	}
+}
