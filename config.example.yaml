@@ -1,0 +1,35 @@
+# Example role setup for omp-thermostat budget markers in ~/.omp/agent/config.yml.
+# Two shapes; pick one, or keep both (a role named in both gets the override).
+#
+# Spec grammar per role value: provider/model[:effort][^budgetMarker]
+#   :effort      omp-native thinking level (low..max), routed by omp itself
+#   ^marker      thinking-budget cap: a preset name from the model entry's
+#                thinkingBudgetPresets in models.yml, or any positive count.
+#                Stripped and resolved at before_subagent_spawn, before the
+#                child resolves its model; inert on models with thinking
+#                pinned off on the wire.
+#
+# Shape 1 (recommended): a named preset that new sessions start on via
+# `modelPreset`. The preset's roles override global `modelRoles`; roles it
+# leaves out fall back to config or built-in priorities. A session-level
+# model selection (TUI `/model`, `--model`, an editor-extension picker, a
+# resumed session's saved model) outranks the preset's `default`.
+modelPreset: local
+modelPresets:
+  local:
+    modelRoles:
+      default: myprovider/qwen4-reasoning
+      task: myprovider/qwen4-reasoning^balanced
+      scout: myprovider/qwen4-reasoning^500
+      reviewer: myprovider/qwen4-reasoning:xhigh^complex
+      sonic: myprovider/qwen4-fast
+    defaultThinkingLevel: high
+
+# Shape 2: per-role overrides applied at subagent spawn, no preset involved.
+# Reaches task-tool children only; the default chat role stays untouched.
+task:
+  agentModelOverrides:
+    scout: myprovider/qwen4-reasoning^500
+    task: myprovider/qwen4-reasoning^balanced
+    reviewer: myprovider/qwen4-reasoning:xhigh^complex
+    sonic: myprovider/qwen4-fast

@@ -1,5 +1,13 @@
 import { describe, test, expect } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import {
+	chmodSync,
+	mkdtempSync,
+	readFileSync,
+	writeFileSync,
+	existsSync,
+	rmSync,
+	statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -7,10 +15,17 @@ import {
 	buildTable,
 	computeInjection,
 	applyToBody,
+	computeThinkingBudget,
 	parseCommandArgs,
 	buildFormHtml,
 	setSamplingInFile,
 	resetSamplingInFile,
+	applySelections,
+	resolveBudgetSuffix,
+	readState,
+	setBudgetSelection,
+	setSubagentBudget,
+	resolveBudgetValue,
 	DEFAULT_SAMPLING_KEYS,
 } from "./index.ts";
 
@@ -33,6 +48,25 @@ providers:
         sampling:
           temperature: "0.7"
       - id: m3
+      - id: m4
+        thinkingBudget: 4000
+        thinkingBudgetPresets:
+          tight: 1000
+          snack: 900
+          balanced: -1
+      - id: m5
+        thinkingBudget: -5
+      - id: m6
+        thinkingBudgetPresets:
+          tight: 400
+      - id: m7
+        thinkingBudget: tight
+        thinkingBudgetPresets:
+          tight: 300
+      - id: m8
+        thinkingBudget: nope
+      - id: m9
+        thinkingBudget: balanced
 `;
 
 describe("buildTable", () => {
@@ -43,9 +77,42 @@ describe("buildTable", () => {
 		const m1 = table.get("m1")!;
 		expect(m1.values).toEqual({ temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0 });
 		expect(m1.whitelist).toEqual(["temperature", "top_p"]);
-		// m2 has only a malformed value → excluded; m3 has no sampling block → excluded
+		// m2 has only a malformed value → excluded; m3 has neither block → excluded
 		expect(table.has("m2")).toBe(false);
 		expect(table.has("m3")).toBe(false);
+		// m4 carries a thinking budget without a sampling block → included, no values
+		const m4 = table.get("m4")!;
+		expect(m4.values).toEqual({});
+		expect(m4.budget).toBe(4000);
+		expect(m1.budget).toBeNull();
+		// m5's negative budget is malformed and it has no sampling block → excluded
+		expect(table.has("m5")).toBe(false);
+		// m7 names its own preset: the cap resolves through the presets block
+		const m7 = table.get("m7")!;
+		expect(m7.budget).toBe(300);
+		expect(m7.budgetName).toBe("tight");
+		// m8 names a preset that does not exist → malformed → excluded
+		expect(table.has("m8")).toBe(false);
+		// m9 names a built-in preset with no custom block
+		const m9 = table.get("m9")!;
+		expect(m9.budget).toBe(4000);
+		expect(m9.budgetName).toBe("balanced");
+	});
+
+	test("merges per-model thinkingBudgetPresets over the built-ins, skipping unknown or malformed names", () => {
+		const { table } = buildTable(SAMPLE_YAML);
+		// m4 sets tight=1000; snack is not a strategy and balanced:-1 is malformed
+		// (both skipped); complex falls back to the built-in
+		expect(table.get("m4")!.presets).toEqual({ tight: 1000, balanced: 4000, complex: 8000 });
+		// m1 defines no block → pure built-ins
+		expect(table.get("m1")!.presets).toEqual({ tight: 2000, balanced: 4000, complex: 8000 });
+		// m6 declares only presets (no sampling, no cap) → still mapped
+		expect(table.has("m6")).toBe(true);
+		expect(table.get("m6")!.presets).toEqual({ tight: 400, balanced: 4000, complex: 8000 });
+		const logs: Array<{ msg: string; meta?: Record<string, unknown> }> = [];
+		buildTable(SAMPLE_YAML, (msg, meta) => logs.push({ msg, meta }));
+		expect(JSON.stringify(logs)).toContain("snack");
+		expect(JSON.stringify(logs)).toContain("balanced");
 	});
 
 	test("logs and skips malformed values and unknown keys", () => {
@@ -57,6 +124,58 @@ describe("buildTable", () => {
 		expect(all).toContain("temperature");
 		// m1's unknown key is ignored with a log
 		expect(all).toContain("bogus_key");
+		// m5's negative budget is ignored with a log
+		expect(all).toContain("m5");
+		expect(all).toContain("thinkingBudget");
+		// m8's unknown preset name is ignored with a log
+		expect(all).toContain("nope");
+	});
+
+	test("applySelections overrides declared defaults and logs skips", () => {
+		const { table } = buildTable(SAMPLE_YAML);
+		const logs: string[] = [];
+		applySelections(table, { m1: "tight", m9: 3500, ghost: "tight", m4: "nope" }, (msg, meta) =>
+			logs.push(`${msg} ${JSON.stringify(meta)}`),
+		);
+		expect(table.get("m1")!.budget).toBe(2000);
+		expect(table.get("m1")!.budgetName).toBe("tight");
+		expect(table.get("m1")!.budgetSource).toBe("selected");
+		expect(table.get("m9")!.budget).toBe(3500);
+		expect(table.get("m9")!.budgetName).toBeUndefined();
+		// malformed selection is logged and the declared default survives
+		expect(table.get("m4")!.budget).toBe(4000);
+		const all = logs.join("\n");
+		expect(all).toContain("ghost");
+		expect(all).toContain("nope");
+	});
+
+	test("resolveBudgetSuffix parses ^ budget markers on role specs", () => {
+		const { table } = buildTable(SAMPLE_YAML);
+		expect(resolveBudgetSuffix("strata/m4^tight", table)).toEqual({
+			model: "m4",
+			budget: 1000,
+			name: "tight",
+			stripped: "strata/m4",
+		});
+		expect(resolveBudgetSuffix("m4^1500", table)).toEqual({ model: "m4", budget: 1500, stripped: "m4" });
+		// native effort/speed suffixes stay on the routed selector; only ^tail is stripped
+		expect(resolveBudgetSuffix("strata/m4:xhigh^tight", table)).toEqual({
+			model: "m4",
+			budget: 1000,
+			name: "tight",
+			stripped: "strata/m4:xhigh",
+		});
+		expect(resolveBudgetSuffix("m4:xhigh:fast^1500", table)).toEqual({
+			model: "m4",
+			budget: 1500,
+			stripped: "m4:xhigh:fast",
+		});
+		expect(resolveBudgetSuffix("m4", table)).toBeUndefined();
+		// `:` is omp's suffix delimiter, not a budget marker anymore
+		expect(resolveBudgetSuffix("m4:tight", table)).toBeUndefined();
+		expect(resolveBudgetSuffix("m4^nope", table)).toBeUndefined();
+		expect(resolveBudgetSuffix("ghost^tight", table)).toBeUndefined();
+		expect(resolveBudgetSuffix("m4^", table)).toBeUndefined();
 	});
 });
 
@@ -74,7 +193,7 @@ describe("computeInjection", () => {
 	test("without a whitelist, sends block keys within the allowed set only", () => {
 		const { allowed } = buildTable(SAMPLE_YAML);
 		const inj = computeInjection(
-			{ values: { temperature: 0.7, repetition_penalty: 1.5 }, whitelist: null },
+			{ values: { temperature: 0.7, repetition_penalty: 1.5 }, whitelist: null, budget: null },
 			allowed,
 		);
 		expect(inj).toEqual({ temperature: 0.7 });
@@ -95,6 +214,7 @@ describe("computeInjection", () => {
 			{
 				values: block,
 				whitelist: ["temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty"],
+				budget: null,
 			},
 			allowed,
 		);
@@ -102,8 +222,43 @@ describe("computeInjection", () => {
 		expect("presence_penalty" in cap).toBe(false);
 		expect("repetition_penalty" in cap).toBe(false);
 		// narrow whitelist drops top_k but keeps the opted-in min_p
-		const narrow = computeInjection({ values: block, whitelist: ["temperature", "min_p"] }, allowed);
+		const narrow = computeInjection(
+			{ values: block, whitelist: ["temperature", "min_p"], budget: null },
+			allowed,
+		);
 		expect(narrow).toEqual({ temperature: 1.0, min_p: 0.0 });
+	});
+});
+
+describe("computeThinkingBudget", () => {
+	test("subagent override replaces the entry cap for one request", () => {
+		const { table } = buildTable(SAMPLE_YAML);
+		const engaged = { reasoning_effort: "low" };
+		// m1 has no entry cap; the override supplies one
+		expect(computeThinkingBudget(table.get("m1")!, engaged, 700)).toBe(700);
+		// an explicit budget in the body still wins
+		expect(computeThinkingBudget(table.get("m1")!, { ...engaged, thinking_budget: 10 }, 700)).toBeUndefined();
+		// no override, no cap
+		expect(computeThinkingBudget(table.get("m1")!, engaged)).toBeUndefined();
+	});
+	const withBudget = (budget: number | null) => ({ values: {} as Record<string, number>, whitelist: null, budget });
+
+	test("injects the cap when thinking engages, in either dialect", () => {
+		const e = withBudget(4000);
+		expect(
+			computeThinkingBudget(e, { model: "m", chat_template_kwargs: { thinking: true, enable_thinking: true, reasoning_effort: "high" } }),
+		).toBe(4000);
+		expect(computeThinkingBudget(e, { model: "m", reasoning_effort: "low" })).toBe(4000);
+	});
+
+	test("stays undefined when off, absent, already set, or no cap declared", () => {
+		const e = withBudget(4000);
+		expect(computeThinkingBudget(e, { model: "m", chat_template_kwargs: { thinking: false, enable_thinking: false } })).toBeUndefined();
+		expect(computeThinkingBudget(e, { model: "m" })).toBeUndefined();
+		expect(
+			computeThinkingBudget(e, { model: "m", chat_template_kwargs: { reasoning_effort: "high" }, thinking_budget: 999 }),
+		).toBeUndefined();
+		expect(computeThinkingBudget(withBudget(null), { model: "m", reasoning_effort: "high" })).toBeUndefined();
 	});
 });
 
@@ -176,6 +331,21 @@ providers:
 		}
 	});
 
+	test("atomic writes preserve the file mode, not umask defaults", () => {
+		const dir = mkdtempSync(join(tmpdir(), "thermostat-mode-"));
+		const file = join(dir, "models.yml");
+		try {
+			writeFileSync(file, FIXTURE);
+			chmodSync(file, 0o600);
+			setSamplingInFile(file, "target", { temperature: 0.5 });
+			expect(statSync(file).mode & 0o777).toBe(0o600);
+			// copyFileSync carries the mode to the first-write backup
+			expect(statSync(file + ".bak").mode & 0o777).toBe(0o600);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("resetSamplingInFile removes only the sampling block", () => {
 		const dir = mkdtempSync(join(tmpdir(), "thermostat-"));
 		const file = join(dir, "models.yml");
@@ -196,9 +366,50 @@ providers:
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	test("budget selections and spawn caps round-trip through the state file", () => {
+		const dir = mkdtempSync(join(tmpdir(), "thermostat-state-"));
+		const file = join(dir, "thermostat.json");
+		try {
+			expect(readState(file)).toEqual({ models: {}, subagents: {} });
+			expect(setBudgetSelection(file, "target", "tight")).toBe(true);
+			expect(readState(file).models).toEqual({ target: "tight" });
+			expect(setBudgetSelection(file, "target", 3500)).toBe(true);
+			expect(readState(file).models).toEqual({ target: 3500 });
+			expect(setBudgetSelection(file, "target", null)).toBe(true);
+			// clearing an absent selection: false, no throw
+			expect(setBudgetSelection(file, "target", null)).toBe(false);
+			expect(setSubagentBudget(file, "scout", { model: "m1", budget: 2000, name: "tight" })).toBe(true);
+			expect(readState(file).subagents).toEqual({ scout: { model: "m1", budget: 2000, name: "tight" } });
+			expect(setSubagentBudget(file, "scout", null)).toBe(true);
+			expect(setSubagentBudget(file, "scout", null)).toBe(false);
+			expect(readState(file)).toEqual({ models: {}, subagents: {} });
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("parseCommandArgs", () => {
+	test("parses the budget subcommand: model plus raw value, and errors", () => {
+		expect(parseCommandArgs("budget m1 tight")).toEqual({ action: "budget", model: "m1", value: "tight" });
+		expect(parseCommandArgs("budget m1 3500")).toEqual({ action: "budget", model: "m1", value: "3500" });
+		expect(parseCommandArgs("budget m1 clear")).toEqual({ action: "budget", model: "m1", value: "clear" });
+		expect(parseCommandArgs("budget m1").action).toBe("error");
+		expect(parseCommandArgs("budget m1 a b").action).toBe("error");
+	});
+
+	test("resolveBudgetValue returns preset names, counts, and clear; rejects the rest", () => {
+		const presets = { tight: 500 };
+		expect(resolveBudgetValue("clear", presets)).toBeNull();
+		expect(resolveBudgetValue("tight", presets)).toBe("tight");
+		expect(resolveBudgetValue("3500", presets)).toBe(3500);
+		expect(resolveBudgetValue("balanced", presets)).toBeUndefined();
+		expect(resolveBudgetValue("0", presets)).toBeUndefined();
+		expect(resolveBudgetValue("-5", presets)).toBeUndefined();
+		expect(resolveBudgetValue("abc", presets)).toBeUndefined();
+	});
+
 	test("parses the documented grammar", () => {
 		expect(parseCommandArgs("")).toEqual({ action: "show" });
 		expect(parseCommandArgs("show")).toEqual({ action: "show" });

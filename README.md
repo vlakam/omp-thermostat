@@ -18,6 +18,10 @@ git clone https://github.com/vlakam/omp-thermostat.git ~/.omp/agent/extensions/o
 
 Restart omp. omp installs extensions by cloning into `~/.omp/agent/extensions/`; there is no npm step.
 
+## Local build / testing
+
+From a checkout of this repo, `./install-local-testing.sh` rsyncs the working tree into the extensions dir (`omp config path`, fallback `~/.omp/agent`) and is idempotent — use it to test uncommitted edits against a live omp. `bun test` covers the working tree. Released-version updates stay a plain `git -C ~/.omp/agent/extensions/omp-thermostat pull`.
+
 ## Usage
 
 ```
@@ -25,6 +29,8 @@ Restart omp. omp installs extensions by cloning into `~/.omp/agent/extensions/`;
 /thermostat <model> key=value …   # set overrides (applies immediately, persists)
 /thermostat reset <model>         # remove a model's overrides
 /thermostat configure <model>     # interactive form (TUI / ACP)
+/thermostat budget <model> <preset|tokens|clear>
+                                  # thinking-token cap (config preset, any positive count, or clear)
 ```
 
 In headless contexts (no interactive UI) `configure` prints the `key=value` grammar instead of opening a form.
@@ -57,7 +63,50 @@ If a model entry declares `compat.samplingParameters`, the injected keys are int
           samplingParameters: [temperature, top_p]
 ```
 
-A complete two-model provider block — a reasoning profile and a non-reasoning profile of one family, including the wire-level thinking-off pin — is in [model.example.yaml](model.example.yaml). Copy it under `providers:` in your `models.yml` and adjust the ids and `baseUrl` to the aliases your server serves.
+A complete provider block — a reasoning profile and a non-reasoning profile of one family, including the wire-level thinking-off pin — is in [model.example.yaml](model.example.yaml); the matching role-level budget setup is in [config.example.yaml](config.example.yaml). Copy it under `providers:` in your `models.yml` and adjust the ids and `baseUrl` to the aliases your server serves.
+
+### Thinking budget (optional)
+
+A per-model `thinkingBudget:` cap is injected as top-level `thinking_budget` whenever a request actually engages thinking. The three strategy names are fixed — `tight`, `balanced`, `complex` — and each model entry sets the caps that fit it under a `thinkingBudgetPresets:` block, so a small model carries smaller caps than a strong one; a model with no block falls back to the built-ins (2000 / 4000 / 8000), and unknown names are ignored (logged):
+
+```yaml
+      - id: some-model
+        thinkingBudgetPresets:
+          tight: 500
+          balanced: 1000
+          complex: 2000
+```
+
+Set a cap with the command — a preset name, any positive token count, or `clear` to remove the selection:
+
+```
+/thermostat budget some-model balanced
+```
+
+A preset name is stored as the name, so its number lives only in the presets block; a count is stored literally. The selection lands in the extension's own state file (`thermostat.json` next to `models.yml` in the agent directory), not in `models.yml`; `show` echoes it as `tight (500) [selected]`.
+
+A model entry may also declare a default cap in `models.yml` (`thinkingBudget: balanced`, or a positive count); it is injected while no selection exists and `show` tags it `[models.yml]`. `thinkingBudget:` accepts a preset name in the file too — injection resolves the name against the entry's presets, so a role entry can declare `thinkingBudget: tight` with no duplicated number.
+
+It is a separate knob from the thinking level: omp's native `thinkingBudgets` setting has no effect on `openai-completions` request bodies, and none of omp's `thinkingFormat` dialects emit a budget field, so the extension stamps it itself. Verified against a Qwen4 vLLM deployment: the template honors top-level `thinking_budget` (overshooting it slightly) and ignores `chat_template_kwargs.thinking_budget`. `--thinking off` sends no budget; an explicit `thinking_budget` already in the request wins; models without `thinkingBudget:` are untouched.
+
+### Subagent budget markers (optional)
+
+A subagent role's model spec may carry a budget marker — `^presetName` or `^count` — wherever you assign it: `task.agentModelOverrides` in `config.yml`, an agent definition's `model` frontmatter (custom roles included), or a `modelRoles` value:
+
+```yaml
+task:
+  agentModelOverrides:
+    scout: myprovider/qwen4-reasoning^tight          # budget preset only
+    reviewer: myprovider/qwen4-reasoning:xhigh^8000  # native effort + custom cap
+```
+
+The marker is `^`, not `:`: omp owns `:` for its native `:thinkingLevel` (`low`…`max`) and `:speed` suffixes, so a `:tight` spec would collide with omp's parser — and with any user-defined budget preset that happens to share an effort name. With `^`, effort and budget compose without ambiguity: the extension strips only the `^tail`, and omp routes the head — `:xhigh` included — natively.
+
+When a child spawns with such a spec, the extension sees it at `before_subagent_spawn` — before omp resolves the model — strips the marker so routing uses the plain selector, and records the resolved cap for the child's requests. Every request of that subagent session (`ctx.agent.name`) on the mapped wire model then gets the marker's cap instead of the model entry's. Re-spawning without the marker clears the recorded cap. `/thermostat show` echoes the recorded caps. A spec whose model is unmapped in `models.yml` keeps the marker and fails omp's resolution loudly — no silent passthrough.
+
+Keep the marker on the role, not on a per-call model: omp refuses a per-call `model` that conflicts with an `agentModelOverrides` entry for the same role (and per-call selectors only accept omp's own `:level` grammar anyway).
+
+A complete role setup — as a named preset or as `task.agentModelOverrides` — lives in [config.example.yaml](config.example.yaml).
 
 ## Tests
 

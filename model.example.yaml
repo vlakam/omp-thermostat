@@ -1,8 +1,8 @@
-# Example `models.yml` provider block for omp-thermostat: two sampling
+# Example `models.yml` provider block for omp-thermostat: three sampling
 # profiles of one model family served by an OpenAI-compatible server.
 #
 # Server-side requirements:
-#   - both model ids below must be accepted by <baseUrl>/chat/completions.
+#   - all model ids below must be accepted by <baseUrl>/chat/completions.
 #     On Strata they are aliases of the same weights (qwen4-reasoning and
 #     qwen4-fast both dispatch to the canonical qwen4-35b-a3b-ud-q4_k_xl);
 #     on other servers, map the ids to whatever aliases your engine serves.
@@ -48,6 +48,21 @@ providers:
           min_p: 0.0
           presence_penalty: 0.0
           repetition_penalty: 1.0
+        # Per-model caps for the three fixed budget strategies used by
+        # `/thermostat budget <model> <value>`; a model with no block falls
+        # back to built-ins (tight=2000, balanced=4000, complex=8000).
+        thinkingBudgetPresets:
+          tight: 2000
+          balanced: 4000
+          complex: 8000
+        # Declared default cap: injected as top-level `thinking_budget` whenever
+        # a request engages thinking (independent of the selected level;
+        # `--thinking off` sends none). Either a positive count or the name of
+        # a preset from the block above — a name keeps the number in one place.
+        # `/thermostat budget <model> <preset|tokens|clear>` stores a selection
+        # in the extension's thermostat.json, which wins over this default.
+        # See README "Configuration".
+        thinkingBudget: balanced
 
       # Non-reasoning profile: same weights, thinking pinned off on the
       # wire, non-thinking-mode sampling.
@@ -72,6 +87,12 @@ providers:
               enable_thinking: false
               thinking: false
           samplingParameters: [temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty]
+        # Dormant while thinking is pinned off on the wire; caps used if it
+        # is ever enabled. Smaller model, smaller caps.
+        thinkingBudgetPresets:
+          tight: 500
+          balanced: 1000
+          complex: 2000
         sampling:
           temperature: 0.7
           top_p: 0.80
@@ -79,3 +100,14 @@ providers:
           min_p: 0.0
           presence_penalty: 1.5
           repetition_penalty: 1.0
+
+# Subagent budgets ride on the role's model spec, not on models.yml: assign
+# the ^-marked spec to the role in your omp config, e.g.
+#   task:
+#     agentModelOverrides:
+#       scout: myprovider/qwen4-reasoning^tight
+#       reviewer: myprovider/qwen4-reasoning:xhigh^8000
+# The extension strips the ^marker at spawn (keeping any :effort suffix for
+# omp) and caps that subagent's requests.
+# A scout with a tight cap is a role spec, not a third model entry:
+#   scout: myprovider/qwen4-reasoning^500   (see config.example.yaml)

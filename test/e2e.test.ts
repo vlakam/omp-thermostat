@@ -37,10 +37,23 @@ describe("end-to-end injection over the wire", () => {
         input: [text]
         contextWindow: 8192
         maxTokens: 64
+        reasoning: true
+        thinking:
+          mode: effort
+          efforts: [low, high]
+          defaultLevel: low
+          requiresEffort: false
+        compat:
+          supportsDeveloperRole: false
+          supportsReasoningEffort: true
+          thinkingFormat: chat-template
+          reasoningDisableMode: chat-template-thinking-false
+          samplingParameters: [temperature, top_p, top_k]
         sampling:
           temperature: 0.42
           top_p: 0.77
           top_k: 11
+        thinkingBudget: 2000
 `,
 		);
 	});
@@ -68,6 +81,9 @@ describe("end-to-end injection over the wire", () => {
 		expect(body.top_p).toBe(0.77);
 		expect(body.top_k).toBe(11);
 		expect("min_p" in body).toBe(false);
+		// thinking engaged at the default level → the model's cap rides along
+		expect(body.chat_template_kwargs).toMatchObject({ reasoning_effort: "low" });
+		expect(body.thinking_budget).toBe(2000);
 		expect(exitCode).toBe(0);
 		expect(stdout).toContain("ok");
 	}, 120_000);
