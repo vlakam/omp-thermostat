@@ -6,7 +6,7 @@ Per-model sampling parameter overrides for [oh-my-pi](https://github.com/can1357
 
 qwen4 — the local model family this setup runs — produces materially different output quality depending on whether reasoning is **enabled or disabled**, and the two modes want **different sampling parameters** — per the model's own docs (2026-12): thinking mode `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0`; non-thinking mode `temperature=0.7, top_p=0.80, top_k=20, min_p=0.0, presence_penalty=1.5, repetition_penalty=1.0`. The deltas when reasoning is off: `temperature` 1.0→0.7, `top_p` 0.95→0.80, `presence_penalty` 0.0→1.5.
 
-omp has no per-model sampling configuration of its own: it sends sampling parameters from its global settings layer, and with no `settings.yml` present it omits the fields entirely, leaving the provider's defaults in charge. The built-in `/sampling` overrides are per-session only and vanish when the session ends. Expressing the difference above therefore means either two model entries each carrying its own sampling block, or re-typing overrides every session.
+omp has no per-model sampling configuration of its own: it sends sampling parameters from its global settings layer, and with no `settings.yml` present it omits the fields entirely, leaving the provider's defaults in charge. The built-in `/sampling` overrides apply to subsequent turns and survive resuming the session, but they are one global session value, not per-model; when both set the same field, omp-thermostat's payload merge wins. Expressing the difference above therefore means either two model entries each carrying its own sampling block, or re-typing overrides every session.
 
 `omp-thermostat` does the former: a `sampling:` block per model entry in `~/.omp/agent/models.yml`, injected into every outgoing provider request via the `before_provider_request` hook, editable mid-session with `/thermostat`, and persistent across restarts because it lives in the config file. No mode logic, no provider-specific code, no hardcoded model ids.
 
@@ -28,7 +28,8 @@ From a checkout of this repo, `./install-local-testing.sh` rsyncs the working tr
 /thermostat show [model]          # list all overrides, or one model's
 /thermostat <model> key=value …   # set overrides (applies immediately, persists)
 /thermostat reset <model>         # remove a model's overrides
-/thermostat configure <model>     # interactive form (TUI / ACP)
+/thermostat configure [model]     # interactive form (TUI / ACP); bare form uses the session model
+/thermostat budget [model]        # show the current cap; bare shows the session model's
 /thermostat budget <model> <preset|tokens|clear>
                                   # thinking-token cap (config preset, any positive count, or clear)
 ```
@@ -87,7 +88,7 @@ A preset name is stored as the name, so its number lives only in the presets blo
 
 A model entry may also declare a default cap in `models.yml` (`thinkingBudget: balanced`, or a positive count); it is injected while no selection exists and `show` tags it `[models.yml]`. `thinkingBudget:` accepts a preset name in the file too — injection resolves the name against the entry's presets, so a role entry can declare `thinkingBudget: tight` with no duplicated number.
 
-It is a separate knob from the thinking level: omp's native `thinkingBudgets` setting has no effect on `openai-completions` request bodies, and none of omp's `thinkingFormat` dialects emit a budget field, so the extension stamps it itself. Verified against a Qwen4 vLLM deployment: the template honors top-level `thinking_budget` (overshooting it slightly) and ignores `chat_template_kwargs.thinking_budget`. `--thinking off` sends no budget; an explicit `thinking_budget` already in the request wins; models without `thinkingBudget:` are untouched.
+It is a separate knob from the thinking level: omp's native `thinkingBudgets` setting has no effect on `openai-completions` request bodies, and none of omp's `thinkingFormat` dialects emit a budget field, so the extension stamps it itself. Where the cap lands on the wire is per-engine — see [Thinking budgets by engine](#thinking-budgets-by-engine). Verified against a Qwen4 vLLM deployment: the template honors top-level `thinking_budget` (overshooting it slightly) and ignores `chat_template_kwargs.thinking_budget`. `--thinking off` sends no budget; an explicit `thinking_budget` already in the request wins; models without `thinkingBudget:` are untouched.
 
 ### Subagent budget markers (optional)
 
@@ -104,9 +105,118 @@ The marker is `^`, not `:`: omp owns `:` for its native `:thinkingLevel` (`low`�
 
 When a child spawns with such a spec, the extension sees it at `before_subagent_spawn` — before omp resolves the model — strips the marker so routing uses the plain selector, and records the resolved cap for the child's requests. Every request of that subagent session (`ctx.agent.name`) on the mapped wire model then gets the marker's cap instead of the model entry's. Re-spawning without the marker clears the recorded cap. `/thermostat show` echoes the recorded caps. A spec whose model is unmapped in `models.yml` keeps the marker and fails omp's resolution loudly — no silent passthrough.
 
+The marker is a dispatch-time mechanism for children: the main session has no spawn event, so a marker on `modelRoles.default` — or on whatever role the main session runs under — is not applied there. For the main session, declare the cap on the model entry (`thinkingBudget:`, see [Configuration](#configuration)) or select one with `/thermostat budget`.
+
 Keep the marker on the role, not on a per-call model: omp refuses a per-call `model` that conflicts with an `agentModelOverrides` entry for the same role (and per-call selectors only accept omp's own `:level` grammar anyway).
 
 A complete role setup — as a named preset or as `task.agentModelOverrides` — lives in [config.example.yaml](config.example.yaml).
+
+## Thinking budgets by engine
+
+The budget amount belongs to the model (`thinkingBudget:`); the wire field belongs to the endpoint. A provider-level `thinkingBudgetPath:` says where the cap goes: a list of segments deep-sets it at a nested path (sibling keys preserved, an explicit value already at the path wins), `false` disables budget injection entirely, and absent sends the legacy top-level `thinking_budget`. Every block below is `api: openai-completions`; other transports get omp's native request handling and no extension fields.
+
+### Live-tested
+
+**Strata** — top-level `thinking_budget`; the server also accepts `reasoning_budget_tokens` (highest precedence), `thinking_token_budget`, and `thinking_budget_tokens`, so use one field per request. [Strata config keys](https://github.com/Niko1221/Strata/blob/main/docs/DETAILS.md#config-keys-strata-modeljson-outside-args). Verified 2026-12-14 against a local Strata at `http://127.0.0.1:47831/v1` (`qwen4-reasoning`): `thinking_budget: 200` kept reasoning short (~230 chars) and the model still ended and answered; 8000 grew reasoning (~530 chars); omitted, reasoning ran naturally. All three runs finished with `stop` and an answer. The server exposes no version endpoint.
+
+```yaml
+providers:
+  strata:
+    baseUrl: http://127.0.0.1:47831/v1 # your Strata endpoint
+    api: openai-completions
+    thinkingBudgetPath: [thinking_budget]
+    models:
+      - id: qwen4-reasoning
+        thinkingBudget: balanced
+```
+
+### Upstream-documented, not live-tested here
+
+**vLLM** — the native cap is `thinking_token_budget`; the serving template needs a reasoning parser (`--reasoning-parser <name>`) so the engine can find the boundary tokens, and a `reasoning` configuration when the parser cannot infer them. [vLLM thinking budget control](https://docs.vllm.ai/en/stable/features/reasoning_outputs/#thinking-budget-control). The older Qwen4 vLLM deployment mentioned above is a separate observation: its template honored top-level `thinking_budget`.
+
+```yaml
+providers:
+  vllm:
+    baseUrl: http://127.0.0.1:8000/v1 # your engine's OpenAI-compatible endpoint
+    api: openai-completions
+    thinkingBudgetPath: [thinking_token_budget]
+    models:
+      - id: your-served-model-id
+        thinkingBudget: balanced
+```
+
+**Basalt** — its OpenAI Chat Completions endpoint accepts top-level `thinking_budget`; thinking toggles with `enable_thinking` or `chat_template_kwargs.enable_thinking`, the top-level toggle winning. The native API uses `thinkingBudget` and the Anthropic endpoint `thinking.budget_tokens` — keep the example on Chat Completions. [Basalt REST API](https://github.com/goodmai/basalt/blob/main/docs/rest-api.md).
+
+```yaml
+providers:
+  basalt:
+    baseUrl: <your Basalt OpenAI-compatible endpoint>
+    api: openai-completions
+    thinkingBudgetPath: [thinking_budget]
+    models:
+      - id: your-served-model-id
+        thinkingBudget: balanced
+```
+
+**llama.cpp, Unsloth GGUF served directly** — the Chat Completions parser accepts `thinking_budget_tokens`; `reasoning_budget_tokens` takes higher priority. The GGUF template must expose a thinking end tag so the server can stop reasoning at the cap. [llama.cpp server request parser](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-common.cpp).
+
+```yaml
+providers:
+  llama-cpp:
+    baseUrl: http://127.0.0.1:8080/v1 # your llama-server endpoint
+    api: openai-completions
+    thinkingBudgetPath: [thinking_budget_tokens]
+    models:
+      - id: your-unsloth-gguf-id
+        thinkingBudget: balanced
+```
+
+**SGLang, strict thinking** — strict-thinking servers read the cap from `custom_params.thinking_budget`; the deep-set preserves other `custom_params` entries. [SGLang thinking budgets](https://github.com/sgl-project/sglang/blob/main/docs/docs/advanced_features/thinking_budget.mdx).
+
+```yaml
+providers:
+  sglang:
+    baseUrl: http://127.0.0.1:30000/v1 # your SGLang endpoint
+    api: openai-completions
+    thinkingBudgetPath: [custom_params, thinking_budget]
+    models:
+      - id: your-served-model-id
+        thinkingBudget: balanced
+```
+
+### Unsupported or unverified
+
+- **Unsloth Studio's OpenAI API** — unverified for the exact Studio build: its source forwards the Anthropic request budget to llama-server as `thinking_budget_tokens`, but whether Studio's OpenAI endpoint forwards and enforces a request-level cap is unconfirmed. The server-side option is the GGUF model-load `reasoning_budget` setting. [Studio request models](https://github.com/unslothai/unsloth/blob/main/studio/backend/models/inference.py) · [Studio routes](https://github.com/unslothai/unsloth/blob/main/studio/backend/routes/inference.py). No block published.
+- **Ollama** — no documented per-request numeric thinking budget on its Chat Completions endpoint; the `think` toggle is boolean only. No block.
+- **LM Studio** — no documented per-request numeric budget on its OpenAI-compatible endpoint. No block.
+
+### Hosted gateways
+
+**Alibaba Cloud Model Studio** — supported Qwen models accept top-level `thinking_budget` on Chat Completions; check the model's rules for combining it with `reasoning_effort`. Upstream-documented. [Alibaba reference](https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions).
+
+```yaml
+providers:
+  alibaba:
+    baseUrl: <Alibaba Model Studio OpenAI-compatible endpoint>
+    api: openai-completions
+    thinkingBudgetPath: [thinking_budget]
+    models:
+      - id: your-supported-qwen-id
+        thinkingBudget: balanced
+```
+
+**OpenRouter (optional)** — routes whose model advertises numeric budget support use `reasoning.max_tokens`; check how the route handles `reasoning.effort`. Upstream-documented. [OpenRouter reasoning tokens](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens).
+
+```yaml
+providers:
+  openrouter:
+    baseUrl: https://openrouter.ai/api/v1
+    api: openai-completions
+    thinkingBudgetPath: [reasoning, max_tokens]
+    models:
+      - id: your-route-model-id
+        thinkingBudget: balanced
+```
 
 ## Tests
 

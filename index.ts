@@ -17,10 +17,13 @@
  */
 import {
 	chmodSync,
+	closeSync,
 	copyFileSync,
 	existsSync,
+	openSync,
 	readFileSync,
 	renameSync,
+	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
@@ -46,12 +49,18 @@ export const KNOWN_SAMPLING_KEYS: readonly string[] = [
 ];
 
 export interface ModelSampling {
+	/** Provider name the entry lives under (models.yml `providers:` key). */
+	provider: string;
+	/** Effective wire api (`model.api` ?? `provider.api`); undefined means the `openai-completions` default. */
+	api?: string;
 	/** Parsed `sampling:` values for one model entry. */
 	values: Record<string, number>;
 	/** `compat.samplingParameters` when the model entry declares it; null otherwise. */
 	whitelist: string[] | null;
 	/** Per-model thinking-token cap from `thinkingBudget:`; null when undeclared or malformed. */
 	budget: number | null;
+	/** Provider `thinkingBudgetPath:` — where the cap rides on the wire. `false` disables budget injection; undefined sends top-level `thinking_budget`. */
+	budgetPath?: readonly string[] | false;
 	/** Preset name when `thinkingBudget:` declared one, so `show` can echo it. */
 	budgetName?: string;
 	/** Where the active cap came from: a selected state entry or the declared default. */
@@ -102,8 +111,28 @@ export function buildTable(yamlText: string, log?: LogFn): TableResult {
 	const allowed = new Set<string>([...DEFAULT_SAMPLING_KEYS, ...allowedExtra]);
 
 	if (providers && typeof providers === "object") {
-		for (const provider of Object.values(providers)) {
-			const models = provider && typeof provider === "object" ? (provider as Record<string, unknown>).models : undefined;
+		for (const [providerName, providerCfg] of Object.entries(providers)) {
+			const providerObj = (providerCfg && typeof providerCfg === "object" ? providerCfg : {}) as Record<string, unknown>;
+			const providerApi = typeof providerObj.api === "string" ? providerObj.api : undefined;
+			const providerCompat = providerObj.compat;
+			const providerWhitelistRaw =
+				providerCompat && typeof providerCompat === "object" ? (providerCompat as Record<string, unknown>).samplingParameters : undefined;
+			// Where the thinking cap goes on the wire: a nested path, or `false`
+			// to disable budget injection entirely. Absent -> legacy top-level.
+			const rawBudgetPath = providerObj.thinkingBudgetPath;
+			let budgetPath: readonly string[] | false | undefined;
+			if (rawBudgetPath === false) {
+				budgetPath = false;
+			} else if (
+				Array.isArray(rawBudgetPath) &&
+				rawBudgetPath.length > 0 &&
+				rawBudgetPath.every((s): s is string => typeof s === "string" && s !== "")
+			) {
+				budgetPath = rawBudgetPath;
+			} else if (rawBudgetPath !== undefined) {
+				log?.("thermostat: ignoring malformed thinkingBudgetPath", { provider: providerName, value: rawBudgetPath });
+			}
+			const models = providerObj.models;
 			if (!Array.isArray(models)) continue;
 			for (const model of models) {
 				if (!model || typeof model !== "object") continue;
@@ -129,14 +158,12 @@ export function buildTable(yamlText: string, log?: LogFn): TableResult {
 				// Per-model caps for the three fixed budget strategies; unknown
 				// names are logged and skipped.
 				const presets: Record<string, number> = { ...BUDGET_PRESETS };
-				let customPresets = false;
 				const rawPresets = entry.thinkingBudgetPresets;
 				if (rawPresets !== undefined) {
 					if (rawPresets && typeof rawPresets === "object" && !Array.isArray(rawPresets)) {
 						for (const [name, value] of Object.entries(rawPresets as Record<string, unknown>)) {
 							if (name in BUDGET_PRESETS && typeof value === "number" && Number.isFinite(value) && value > 0) {
 								presets[name] = value;
-								customPresets = true;
 							} else {
 								log?.("thermostat: ignoring unknown or malformed thinkingBudgetPresets entry", { model: id, name, value });
 							}
@@ -167,24 +194,51 @@ export function buildTable(yamlText: string, log?: LogFn): TableResult {
 					}
 				}
 
-				if (Object.keys(values).length === 0 && budget === null && !customPresets) {
-					log?.("thermostat: no valid sampling values, thinkingBudget, or presets; model excluded", { model: id });
-					continue;
-				}
-
-				const compat = entry.compat;
-				const whitelistRaw =
-					compat && typeof compat === "object" ? (compat as Record<string, unknown>).samplingParameters : undefined;
+				// Effective whitelist: model-level compat wins, then provider-level,
+				// else null (unrestricted). An empty array stays empty and injects
+				// nothing.
+				const modelCompat = entry.compat;
+				const modelWhitelistRaw =
+					modelCompat && typeof modelCompat === "object" ? (modelCompat as Record<string, unknown>).samplingParameters : undefined;
+				const whitelistRaw = modelWhitelistRaw !== undefined ? modelWhitelistRaw : providerWhitelistRaw;
 				const whitelist = Array.isArray(whitelistRaw)
 					? whitelistRaw.filter((v): v is string => typeof v === "string")
 					: null;
+				const api = (typeof entry.api === "string" ? entry.api : undefined) ?? providerApi;
 
-				table.set(id, { values, whitelist, budget, budgetName, budgetSource, presets });
+				table.set(`${providerName}/${id}`, { provider: providerName, api, values, whitelist, budget, budgetName, budgetSource, presets, budgetPath });
 			}
 		}
 	}
 
 	return { table, allowed };
+}
+
+/**
+ * Resolve a lookup of `model` (bare wire id or canonical `provider/id`) to a
+ * table key: an exact canonical key wins, then `provider/model`, then a bare
+ * id when exactly one entry carries it. Undefined when ambiguous or unknown.
+ * Pure.
+ */
+export function resolveModelKey(
+	table: Map<string, ModelSampling>,
+	provider: string | undefined,
+	model: string,
+): string | undefined {
+	if (table.has(model)) return model;
+	if (provider !== undefined) {
+		const qualified = `${provider}/${model}`;
+		if (table.has(qualified)) return qualified;
+	}
+	let found: string | undefined;
+	let count = 0;
+	for (const key of table.keys()) {
+		if (key.endsWith(`/${model}`)) {
+			count++;
+			found = key;
+		}
+	}
+	return count === 1 ? found : undefined;
 }
 
 /**
@@ -199,7 +253,8 @@ export function applySelections(
 	log?: LogFn,
 ): void {
 	for (const [model, raw] of Object.entries(selections)) {
-		const entry = table.get(model);
+		const key = resolveModelKey(table, undefined, model);
+		const entry = key !== undefined ? table.get(key) : undefined;
 		if (!entry) {
 			log?.("thermostat: ignoring selected budget for an unmapped model", { model });
 			continue;
@@ -224,8 +279,8 @@ export function applySelections(
 export interface BudgetSuffix {
 	/** Wire model id (provider prefix stripped). */
 	model: string;
-	/** Resolved cap in tokens. */
-	budget: number;
+	/** Resolved cap in tokens; null when the tail named neither preset nor count (the marker is stripped so the model still resolves). */
+	budget: number | null;
 	/** Preset name when the suffix named one. */
 	name?: string;
 	/** The selector with the `^suffix` removed — what omp routes on (native `:effort`/`:speed` suffixes preserved). */
@@ -238,8 +293,9 @@ export interface BudgetSuffix {
  * `provider/qwen4-reasoning:xhigh^8000`. The budget marker is `^` — never
  * `:`, which omp owns for `:thinkingLevel`/`:speed` — so effort and budget
  * compose without ambiguity. Pure; undefined when the selector carries no
- * marker, the model is unmapped, or the marker's tail is neither preset nor
- * count.
+ * marker or the model is unmapped. When the model maps but the tail is
+ * neither preset nor count, the result carries `budget: null` so the caller
+ * strips the marker and the model still resolves.
  */
 export function resolveBudgetSuffix(pattern: string, table: Map<string, ModelSampling>): BudgetSuffix | undefined {
 	const cut = pattern.lastIndexOf("^");
@@ -247,14 +303,17 @@ export function resolveBudgetSuffix(pattern: string, table: Map<string, ModelSam
 
 	const head = pattern.slice(0, cut);
 	const tail = pattern.slice(cut + 1);
-	const slash = head.indexOf("/");
 	// The head may carry omp-native `:effort`/`:speed` suffixes (and model ids
 	// may contain colons, e.g. `qwen3:8b`): try the longest table-key match
-	// first. `stripped` keeps the head untouched for omp routing.
-	let key = slash === -1 ? head : head.slice(slash + 1);
+	// first, including a unique bare id. `stripped` keeps the head untouched
+	// for omp routing.
+	let key = head;
 	for (;;) {
-		const entry = table.get(key);
-		if (entry) return resolveTail(entry, key, tail, head);
+		const canonical = table.get(key) !== undefined ? key : resolveModelKey(table, undefined, key);
+		if (canonical !== undefined) {
+			const slash = canonical.indexOf("/");
+			return resolveTail(table.get(canonical)!, slash === -1 ? canonical : canonical.slice(slash + 1), tail, head);
+		}
 		const colon = key.lastIndexOf(":");
 		if (colon <= 0) return undefined;
 		key = key.slice(0, colon);
@@ -267,12 +326,12 @@ function resolveTail(
 	model: string,
 	tail: string,
 	stripped: string,
-): BudgetSuffix | undefined {
+): BudgetSuffix {
 	const presets = entry.presets ?? BUDGET_PRESETS;
 	if (presets[tail] !== undefined) return { model, budget: presets[tail], name: tail, stripped };
 	const num = Number(tail);
-	if (Number.isFinite(num) && num > 0) return { model, budget: num, stripped };
-	return undefined;
+	if (Number.isInteger(num) && num > 0) return { model, budget: num, stripped };
+	return { model, budget: null, stripped };
 }
 
 /**
@@ -294,8 +353,9 @@ export function computeInjection(entry: ModelSampling, allowed: Set<string>): Re
  * Thinking-token budget for a request body, from the model's `thinkingBudget:`
  * cap. Defined only when the request actually engages thinking (chat-template
  * kwargs or a top-level effort) and carries no explicit budget already; the
- * caller sends it as top-level `thinking_budget`. `override` (a cap recorded
- * at subagent spawn) replaces the entry cap for one request.
+ * caller sends it where the provider puts it (`thinkingBudgetPath:`, default
+ * top-level `thinking_budget`). `override` (a cap recorded at subagent spawn)
+ * replaces the entry cap for one request.
  * Off and unmapped requests get undefined. Pure.
  */
 export function computeThinkingBudget(
@@ -305,16 +365,79 @@ export function computeThinkingBudget(
 ): number | undefined {
 	const cap = override ?? entry.budget;
 	if (cap === null) return undefined;
-	if (typeof body.thinking_budget === "number") return undefined;
+	// Provider disabled budget injection entirely.
+	if (entry.budgetPath === false) return undefined;
+	// An explicit budget already on the wire wins, wherever the provider puts it.
+	const existing =
+		entry.budgetPath === undefined
+			? (typeof body.thinking_budget === "number" ? body.thinking_budget : undefined)
+			: getBudgetAt(body, entry.budgetPath);
+	if (existing !== undefined) return undefined;
 	const ctk = body.chat_template_kwargs;
 	const kwargs =
 		ctk && typeof ctk === "object" && !Array.isArray(ctk) ? (ctk as Record<string, unknown>) : undefined;
-	const engaged =
-		(kwargs !== undefined &&
-			(kwargs.thinking === true || kwargs.enable_thinking === true || typeof kwargs.reasoning_effort === "string")) ||
-		typeof body.reasoning_effort === "string";
-	if (!engaged) return undefined;
+	const reasoning =
+		body.reasoning && typeof body.reasoning === "object" && !Array.isArray(body.reasoning)
+			? (body.reasoning as Record<string, unknown>)
+			: undefined;
+	// Engagement dialects across engines: top-level and chat-template kwargs
+	// effort/boolean switches, plus nested `reasoning.effort`. An explicit off
+	// signal ("none", false) wins over any positive one in any position.
+	const onOff = (v: unknown): "on" | "off" | undefined => (v === true ? "on" : v === false ? "off" : undefined);
+	const effort = (v: unknown): "on" | "off" | undefined =>
+		typeof v === "string" ? (v === "none" ? "off" : "on") : undefined;
+	const signals = [
+		effort(body.reasoning_effort),
+		effort(kwargs?.reasoning_effort),
+		effort(reasoning?.effort),
+		onOff(body.enable_thinking),
+		onOff(kwargs?.enable_thinking),
+		onOff(body.thinking),
+		onOff(kwargs?.thinking),
+	];
+	if (signals.includes("off") || !signals.includes("on")) return undefined;
 	return cap;
+}
+
+/**
+ * Reads the number at a nested path in a request body; undefined when the
+ * path is absent or its leaf is not a number. Pure.
+ */
+export function getBudgetAt(body: Record<string, unknown>, path: readonly string[]): number | undefined {
+	let cur = body;
+	for (const seg of path.slice(0, -1)) {
+		const next = cur[seg];
+		if (!next || typeof next !== "object" || Array.isArray(next)) return undefined;
+		// Narrowed above to a non-array object; unknown needs the structural cast.
+		cur = next as Record<string, unknown>;
+	}
+	const leaf = cur[path[path.length - 1]];
+	return typeof leaf === "number" ? leaf : undefined;
+}
+
+/**
+ * Deep-sets `value` at `path` in a copy of the body, preserving sibling keys
+ * and any pre-existing intermediate objects; the explicit value wins at the
+ * leaf. Pure.
+ */
+export function setBudgetAt(body: Record<string, unknown>, path: readonly string[], value: number): Record<string, unknown> {
+	const out: Record<string, unknown> = { ...body };
+	let cur = out;
+	for (const seg of path.slice(0, -1)) {
+		const next = cur[seg];
+		if (next && typeof next === "object" && !Array.isArray(next)) {
+			// Narrowed above to a non-array object; unknown needs the structural cast.
+			const cloned: Record<string, unknown> = { ...(next as Record<string, unknown>) };
+			cur[seg] = cloned;
+			cur = cloned;
+		} else {
+			const made: Record<string, unknown> = {};
+			cur[seg] = made;
+			cur = made;
+		}
+	}
+	cur[path[path.length - 1]] = value;
+	return out;
 }
 
 /**
@@ -330,6 +453,7 @@ export function applyToBody(
 	if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
 	if (typeof (body as Record<string, unknown>).model !== "string") return undefined;
 	if (!entry) return undefined;
+	if (entry.api !== undefined && entry.api !== "openai-completions") return undefined;
 	const injection = computeInjection(entry, allowed);
 	if (Object.keys(injection).length === 0) return undefined;
 	return { ...(body as Record<string, unknown>), ...injection };
@@ -339,7 +463,8 @@ export type CommandAction =
 	| { action: "show"; model?: string }
 	| { action: "set"; model: string; values: Record<string, number> }
 	| { action: "reset"; model: string }
-	| { action: "configure"; model: string }
+	| { action: "configure"; model?: string }
+	| { action: "budgetShow"; model?: string }
 	| { action: "budget"; model: string; value: string }
 	| { action: "error"; message: string };
 
@@ -355,7 +480,7 @@ export const BUDGET_PRESETS: Readonly<Record<string, number>> = {
 };
 
 const USAGE =
-	"/thermostat show [model] | <model> key=value … | reset <model> | configure <model> | budget <model> <preset|tokens|clear>";
+	"/thermostat show [model] | <model> key=value … | reset <model> | configure [model] | budget [model] [preset|tokens|clear]";
 
 /**
  * Parse `/thermostat` arguments. Pure.
@@ -378,11 +503,19 @@ export function parseCommandArgs(args: string): CommandAction {
 	}
 	const parts = trimmed.split(/\s+/);
 	const head = parts[0];
-	if (head === "reset" || head === "configure") {
-		if (parts.length !== 2) return { action: "error", message: `${head} takes exactly one model. ${USAGE}` };
-		return { action: head, model: parts[1] };
+	if (head === "reset") {
+		if (parts.length !== 2) return { action: "error", message: `reset takes exactly one model. ${USAGE}` };
+		return { action: "reset", model: parts[1] };
+	}
+	if (head === "configure") {
+		// Bare `configure` targets the session's current model (resolved by the handler).
+		if (parts.length === 1) return { action: "configure" };
+		if (parts.length !== 2) return { action: "error", message: `configure takes at most one model. ${USAGE}` };
+		return { action: "configure", model: parts[1] };
 	}
 	if (head === "budget") {
+		// No value: show the cap for the named or current model; one value: set it.
+		if (parts.length <= 2) return { action: "budgetShow", model: parts[1] };
 		if (parts.length !== 3) {
 			return { action: "error", message: `budget takes a model and a preset, a token count, or "clear". ${USAGE}` };
 		}
@@ -397,9 +530,25 @@ export function parseCommandArgs(args: string): CommandAction {
 		if (!KNOWN_SAMPLING_KEYS.includes(key)) {
 			return { action: "error", message: `unknown sampling key "${key}". ${USAGE}` };
 		}
-		const num = Number(part.slice(eq + 1));
+		const raw = part.slice(eq + 1);
+		if (raw === "") {
+			return { action: "error", message: `"${key}=" is empty; set a number or use reset. ${USAGE}` };
+		}
+		const num = Number(raw);
 		if (!Number.isFinite(num)) {
-			return { action: "error", message: `"${key}=${part.slice(eq + 1)}" is not a number. ${USAGE}` };
+			return { action: "error", message: `"${key}=${raw}" is not a number. ${USAGE}` };
+		}
+		const range = KEY_RANGES[key];
+		if (range) {
+			if (range.min !== undefined && num < range.min) {
+				return { action: "error", message: `"${key}=${raw}" is below the minimum (${range.min}). ${USAGE}` };
+			}
+			if (range.max !== undefined && num > range.max) {
+				return { action: "error", message: `"${key}=${raw}" is above the maximum (${range.max}). ${USAGE}` };
+			}
+			if (range.step === 1 && !Number.isInteger(num)) {
+				return { action: "error", message: `"${key}=${raw}" is not an integer. ${USAGE}` };
+			}
 		}
 		values[key] = num;
 	}
@@ -409,7 +558,7 @@ export function parseCommandArgs(args: string): CommandAction {
 /**
  * Resolve a `/thermostat budget` value against a model's presets: "clear" ->
  * null, a preset name -> that name (the cap stays in the presets block), a
- * positive count -> the count; undefined when neither. Pure.
+ * positive integer token count -> the count; undefined when neither. Pure.
  */
 export function resolveBudgetValue(
 	value: string,
@@ -418,7 +567,7 @@ export function resolveBudgetValue(
 	if (value === "clear") return null;
 	if (presets[value] !== undefined) return value;
 	const num = Number(value);
-	if (Number.isFinite(num) && num > 0) return num;
+	if (Number.isInteger(num) && num > 0) return num;
 	return undefined;
 }
 
@@ -428,8 +577,8 @@ function escapeHtml(value: string): string {
 
 /**
  * Build the configure dialog form HTML (plan §4): a number input per allowed
- * sampling key, prefilled from current values; empty submission removes/leaves
- * unset. Pure.
+ * sampling key plus any key already present in the current values, prefilled
+ * from current values; empty submission removes/leaves unset. Pure.
  */
 export function buildFormHtml(
 	model: string,
@@ -437,7 +586,11 @@ export function buildFormHtml(
 	allowed: readonly string[],
 ): string {
 	const modelEsc = escapeHtml(model);
-	const fields = allowed.map(key => {
+	const keys = [...allowed];
+	for (const key of Object.keys(current)) {
+		if (!keys.includes(key)) keys.push(key);
+	}
+	const fields = keys.map(key => {
 		const range = KEY_RANGES[key];
 		const attrs = [
 			`type="number"`,
@@ -458,33 +611,96 @@ export function buildFormHtml(
 	].join("\n");
 }
 
-/** Locate the model entry map for `model` inside a parsed models.yml document. */
-function findModelItem(doc: Document, model: string): YAMLMap | undefined {
+/**
+ * Locate the model entry map for the bare `model` inside a parsed models.yml
+ * document. With `provider` given, only that provider's section matches;
+ * without it, the match must be unique across providers (ambiguous bare ids
+ * return undefined).
+ */
+function findModelItem(doc: Document, model: string, provider?: string): YAMLMap | undefined {
 	const providers = doc.get("providers");
 	if (!isMap(providers)) return undefined;
+	let found: YAMLMap | undefined;
+	let count = 0;
 	for (const pair of providers.items) {
-		const provider = pair.value;
-		if (!isMap(provider)) continue;
-		const models = provider.get("models");
+		const providerNode = pair.value;
+		if (!isMap(providerNode)) continue;
+		if (provider !== undefined) {
+			const name = isScalar(pair.key) ? pair.key.value : undefined;
+			if (name !== provider) continue;
+		}
+		const models = providerNode.get("models");
 		if (!isSeq(models)) continue;
 		for (const entry of models.items) {
 			if (!isMap(entry)) continue;
 			const idNode = entry.get("id");
 			const id = isScalar(idNode) ? idNode.value : idNode;
-			if (id === model) return entry;
+			if (id === model) {
+				count++;
+				found = entry;
+			}
 		}
 	}
-	return undefined;
+	return provider !== undefined ? found : count === 1 ? found : undefined;
+}
+
+/** Split a target into provider name and bare id: canonical `provider/id` splits at the first slash; a bare id has no provider. */
+function splitTarget(model: string): { provider?: string; id: string } {
+	const slash = model.indexOf("/");
+	return slash === -1 ? { id: model } : { provider: model.slice(0, slash), id: model.slice(slash + 1) };
 }
 
 /**
+ * Serialize read-modify-write access to `path` across processes: an O_EXCL
+ * lockfile beside it; a lock older than 30s (crashed holder) is stolen.
+ */
+export function withLock<T>(path: string, fn: () => T): T {
+	const lockPath = `${path}.lock`;
+	const deadline = Date.now() + 5000;
+	for (;;) {
+		try {
+			closeSync(openSync(lockPath, "wx"));
+			break;
+		} catch (e) {
+			// Node errno objects carry `code`; catch yields unknown.
+			const err = e as NodeJS.ErrnoException;
+			if (err.code !== "EEXIST") throw e;
+			try {
+				if (Date.now() - statSync(lockPath).mtimeMs > 30_000) rmSync(lockPath, { force: true });
+			} catch {
+				/* lock vanished between stat and retry: loop retries the create */
+			}
+			if (Date.now() > deadline) throw new Error(`timed out waiting for lock ${lockPath}`);
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+		}
+	}
+	try {
+		return fn();
+	} finally {
+		rmSync(lockPath, { force: true });
+	}
+}
+
+/** Last-write mtime of `path` in ms; 0 when the file is missing. Pure stat. */
+export function fileMtime(path: string): number {
+	try {
+		return statSync(path).mtimeMs;
+	} catch {
+		return 0;
+	}
+}
+
+let tmpCounter = 0;
+
+/**
  * Write content to `path` atomically: keep a .bak of the original content
- * (first write only, so it survives repeated edits), then temp+rename.
+ * (first write only, so it survives repeated edits), then temp+rename. The
+ * temp name carries pid+counter so parallel writers never share one.
  */
 function atomicWrite(path: string, content: string): void {
 	const bak = path + ".bak";
 	if (existsSync(path) && !existsSync(bak)) copyFileSync(path, bak);
-	const tmp = `${dirname(path)}/.${basename(path)}.tmp`;
+	const tmp = `${dirname(path)}/.${basename(path)}.${process.pid}.${tmpCounter++}.tmp`;
 	writeFileSync(tmp, content);
 	// writeFileSync would create the temp with umask defaults (often 0644);
 	// models.yml can hold provider apiKeys, so carry the original mode over.
@@ -498,16 +714,31 @@ function atomicWrite(path: string, content: string): void {
 
 
 /**
- * Set (replace) a model's `sampling:` block in a models.yml file, preserving
- * the rest of the document (comments included, via the yaml document API).
- * Throws when the model is not found.
+ * Merge into a model's `sampling:` block in a models.yml file: keys absent
+ * from `values` survive, the rest of the document is preserved (comments
+ * included, via the yaml document API). Throws when the model is not found.
  */
 export function setSamplingInFile(path: string, model: string, values: Record<string, number>): void {
-	const doc = parseDocument(readFileSync(path, "utf8"));
-	const item = findModelItem(doc, model);
-	if (!item) throw new Error(`model "${model}" not found in ${path}`);
-	item.set("sampling", doc.createNode(values));
-	atomicWrite(path, doc.toString());
+	withLock(path, () => {
+		const doc = parseDocument(readFileSync(path, "utf8"));
+		const { provider, id } = splitTarget(model);
+		const item = findModelItem(doc, id, provider);
+		if (!item) throw new Error(`model "${model}" not found in ${path}`);
+		const merged: Record<string, number> = {};
+		const existing = item.get("sampling");
+		if (isMap(existing)) {
+			for (const pair of existing.items) {
+				const key = isScalar(pair.key) ? pair.key.value : undefined;
+				const val = isScalar(pair.value) ? pair.value.value : undefined;
+				if (typeof key === "string" && typeof val === "number" && Number.isFinite(val)) {
+					merged[key] = val;
+				}
+			}
+		}
+		Object.assign(merged, values);
+		item.set("sampling", doc.createNode(merged));
+		atomicWrite(path, doc.toString());
+	});
 }
 
 /**
@@ -515,20 +746,27 @@ export function setSamplingInFile(path: string, model: string, values: Record<st
  * block; throws when the model is not found.
  */
 export function resetSamplingInFile(path: string, model: string): boolean {
-	const doc = parseDocument(readFileSync(path, "utf8"));
-	const item = findModelItem(doc, model);
-	if (!item) throw new Error(`model "${model}" not found in ${path}`);
-	if (!item.has("sampling")) return false;
-	item.delete("sampling");
-	atomicWrite(path, doc.toString());
-	return true;
+	return withLock(path, () => {
+		const doc = parseDocument(readFileSync(path, "utf8"));
+		const { provider, id } = splitTarget(model);
+		const item = findModelItem(doc, id, provider);
+		if (!item) throw new Error(`model "${model}" not found in ${path}`);
+		if (!item.has("sampling")) return false;
+		item.delete("sampling");
+		atomicWrite(path, doc.toString());
+		return true;
+	});
 }
 
 /** Extension state: selected budgets and caps recorded at subagent spawn. */
 export interface ThermostatState {
 	/** Model id → selected cap: preset name or positive count. */
 	models: Record<string, string | number>;
-	/** Agent-definition name → cap recorded from a spawn model-spec suffix. */
+	/**
+	 * Agent-definition name → cap recorded from a spawn model-spec suffix. The
+	 * marker lives in the role's model spec, so every child of a marked role
+	 * shares that role's cap; an unmarked re-spawn clears it.
+	 */
 	subagents: Record<string, SubagentBudget>;
 }
 
@@ -571,15 +809,17 @@ export function writeState(path: string, state: ThermostatState): void {
  * selection.
  */
 export function setBudgetSelection(path: string, model: string, budget: string | number | null): boolean {
-	const state = readState(path);
-	if (budget === null) {
-		if (state.models[model] === undefined) return false;
-		delete state.models[model];
-	} else {
-		state.models[model] = budget;
-	}
-	writeState(path, state);
-	return true;
+	return withLock(path, () => {
+		const state = readState(path);
+		if (budget === null) {
+			if (state.models[model] === undefined) return false;
+			delete state.models[model];
+		} else {
+			state.models[model] = budget;
+		}
+		writeState(path, state);
+		return true;
+	});
 }
 
 /**
@@ -587,15 +827,17 @@ export function setBudgetSelection(path: string, model: string, budget: string |
  * state file. Returns false when clearing an absent cap.
  */
 export function setSubagentBudget(path: string, agent: string, entry: SubagentBudget | null): boolean {
-	const state = readState(path);
-	if (entry === null) {
-		if (state.subagents[agent] === undefined) return false;
-		delete state.subagents[agent];
-	} else {
-		state.subagents[agent] = entry;
-	}
-	writeState(path, state);
-	return true;
+	return withLock(path, () => {
+		const state = readState(path);
+		if (entry === null) {
+			if (state.subagents[agent] === undefined) return false;
+			delete state.subagents[agent];
+		} else {
+			state.subagents[agent] = entry;
+		}
+		writeState(path, state);
+		return true;
+	});
 }
 
 /** models.yml location: the agent-directory override omp itself honors (PI_CODING_AGENT_DIR), else the default profile. */
@@ -608,6 +850,7 @@ const statePath = () => join(dirname(modelsPath()), "thermostat.json");
 export default function (pi: ExtensionAPI) {
 	let state: TableResult = { table: new Map(), allowed: new Set(DEFAULT_SAMPLING_KEYS) };
 	let subs = new Map<string, SubagentBudget>();
+	let cacheStamp = { models: 0, state: 0 };
 
 	const log: LogFn = (msg, meta) => {
 		try {
@@ -634,38 +877,56 @@ export default function (pi: ExtensionAPI) {
 			subs = new Map();
 			log("thermostat: could not read models.yml; injection disabled", { error: String(e) });
 		}
+		cacheStamp = { models: fileMtime(modelsPath()), state: fileMtime(statePath()) };
+	};
+	/** Reload when models.yml or the state file changed outside this process. */
+	const refresh = () => {
+		const models = fileMtime(modelsPath());
+		const state_ = fileMtime(statePath());
+		if (models !== cacheStamp.models || state_ !== cacheStamp.state) reload();
 	};
 	reload();
 
 	pi.on("before_provider_request", (event, ctx) => {
+		refresh();
 		try {
 			const body = event.payload;
 			if (!body || typeof body !== "object" || Array.isArray(body)) return;
 			const model = (body as Record<string, unknown>).model;
 			if (typeof model !== "string") return;
-			const entry = state.table.get(model);
+			const provider = (ctx.model as { provider?: string } | undefined)?.provider;
+			const key = resolveModelKey(state.table, provider, model);
+			const entry = key !== undefined ? state.table.get(key) : undefined;
 			if (!entry) return;
-			// Caps recorded at spawn key on the agent-definition name; the model
-			// part guards against a mis-routed request.
+			// Extension fields (sampling params, thinking_budget) are openai-completions
+			// wire shapes; other apis get the payload untouched.
+			if (entry.api !== undefined && entry.api !== "openai-completions") return;
+			// Cap recorded at spawn under the agent-definition name; the model part
+			// guards against a mis-routed request. Children run in their own process
+			// and read the recorded cap when their extension loads.
 			const agentName = (ctx as { agent?: { name?: string } } | undefined)?.agent?.name;
 			const sub = agentName !== undefined ? subs.get(agentName) : undefined;
 			if (sub && sub.model !== model) {
-				log?.("thermostat: subagent budget skipped; model mismatch", { agent: agentName, mapped: sub.model, model });
+				log("thermostat: subagent budget skipped; model mismatch", { agent: agentName, mapped: sub.model, model });
 			}
 			const override = sub && sub.model === model ? sub.budget : undefined;
 			const out = applyToBody(body, entry, state.allowed);
 			const budget = computeThinkingBudget(entry, body as Record<string, unknown>, override);
-			if (out) {
-				if (budget !== undefined) out.thinking_budget = budget;
+			if (out === undefined && budget === undefined) return;
+			const base = out ?? { ...(body as Record<string, unknown>) };
+			if (budget === undefined) {
 				const keys = Object.keys(computeInjection(entry, state.allowed));
-				log("thermostat: injected sampling params", { model, keys, thinking_budget: budget });
-				return out;
+				log("thermostat: injected sampling params", { model, keys });
+				return base;
 			}
-			if (budget !== undefined) {
-				log("thermostat: injected thinking budget", { model, thinking_budget: budget });
-				return { ...(body as Record<string, unknown>), thinking_budget: budget };
-			}
-			return;
+			const path = entry.budgetPath;
+			const result = path !== false && path !== undefined ? setBudgetAt(base, path, budget) : { ...base, thinking_budget: budget };
+			log("thermostat: injected thinking budget", {
+				model,
+				thinking_budget: budget,
+				path: path !== false && path !== undefined ? path.join(".") : "thinking_budget",
+			});
+			return result;
 		} catch (e) {
 			log("thermostat: injection skipped after error", { error: String(e) });
 			return;
@@ -675,10 +936,13 @@ export default function (pi: ExtensionAPI) {
 	// Subagent budget markers: a role's model spec (task.agentModelOverrides
 	// or agent frontmatter) may carry `^presetName` or `^count`. This runs at
 	// dispatch, before the child resolves its model: strip the marker so omp
-	// routes the head (native `:effort`/`:speed` suffixes included), and
-	// record the resolved cap for the child's requests. Re-spawning without a
-	// marker clears a stale cap.
+	// routes the head (native `:effort`/`:speed` suffixes included), and record
+	// the resolved cap for the child's process. Re-spawning without a marker
+	// clears a stale cap. Caps are keyed by role name: patterns expand from the
+	// role definition, so concurrent same-role spawns record the same cap; a
+	// refresh or clear only happens when the role spec changes between spawns.
 	pi.on("before_subagent_spawn", (event) => {
+		refresh();
 		try {
 			const patterns = event.patterns;
 			let stripped: string[] | undefined;
@@ -688,7 +952,11 @@ export default function (pi: ExtensionAPI) {
 				if (!r) continue;
 				if (!stripped) stripped = [...patterns];
 				stripped[i] = r.stripped;
-				if (!cap) cap = { model: r.model, budget: r.budget, name: r.name };
+				if (r.budget === null) {
+					log("thermostat: unknown budget marker, stripped so the model resolves", { pattern: patterns[i], model: r.model });
+				} else if (!cap) {
+					cap = { model: r.model, budget: r.budget, name: r.name };
+				}
 			}
 			const agentName = event.agent;
 			if (agentName !== undefined) {
@@ -731,14 +999,31 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.notify(`thermostat: ${e instanceof Error ? e.message : String(e)}`, "error");
 	};
 
+	const notifyUnknown = (ctx: ExtensionCommandContext, model: string | undefined) => {
+		ctx.ui.notify(
+			model !== undefined
+				? `thermostat: "${model}" is unknown or ambiguous; use provider/model`
+				: "thermostat: the current session model is not mapped in models.yml",
+			"error",
+		);
+	};
+
+	const budgetLine = (entry: ModelSampling): string =>
+		entry.budget !== null
+			? `${entry.budgetName ? `${entry.budgetName} (${entry.budget})` : entry.budget}${
+					entry.budgetSource === "selected" ? " [selected]" : entry.budgetSource === "default" ? " [models.yml]" : ""
+				}`
+			: "none declared";
+
 	const doShow = (ctx: ExtensionCommandContext, model?: string) => {
 		const lines: string[] = [
 			`thermostat — per-model sampling (source: ${modelsPath()}, budgets: ${statePath()})`,
 			`allowed keys: ${[...state.allowed].join(", ")}`,
 		];
 		if (model) {
-			const entry = state.table.get(model);
-			lines.push(entry ? describeEntry(model, entry) : `${model}: no sampling values mapped`);
+			const key = resolveModelKey(state.table, undefined, model);
+			const entry = key !== undefined ? state.table.get(key) : undefined;
+			lines.push(entry ? describeEntry(key!, entry) : `${model}: no sampling values mapped`);
 			if (entry) {
 				lines.push(
 					`presets: ${Object.entries(entry.presets ?? BUDGET_PRESETS)
@@ -880,24 +1165,54 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("thermostat", {
 		description:
-			"Per-model sampling (models.yml) and selected thinking budgets (thermostat.json): show [model] | <model> key=value … | reset <model> | configure <model> | budget <model> <preset|tokens|clear>",
+			"Per-model sampling (models.yml) and selected thinking budgets (thermostat.json): show [model] | <model> key=value … | reset <model> | configure [model] | budget [model] [preset|tokens|clear]",
 		handler: async (args: string, ctx: ExtensionCommandContext) => {
+			refresh();
 			const action = parseCommandArgs(args);
+			const target = (model: string): string | undefined => resolveModelKey(state.table, undefined, model);
+			// Bare `configure`/`budget` fall back to the session's current model.
+			const targetOrDefault = (model: string | undefined): string | undefined => {
+				if (model !== undefined) return target(model);
+				const cur = ctx.models.current();
+				return cur !== undefined ? resolveModelKey(state.table, cur.provider, cur.id) : undefined;
+			};
 			switch (action.action) {
 				case "show":
 					doShow(ctx, action.model);
 					return;
-				case "set":
-					await doSet(ctx, action.model, action.values);
+				case "set": {
+					const key = target(action.model);
+					if (!key) return notifyUnknown(ctx, action.model);
+					await doSet(ctx, key, action.values);
 					return;
-				case "reset":
-					await doReset(ctx, action.model);
+				}
+				case "reset": {
+					const key = target(action.model);
+					if (!key) return notifyUnknown(ctx, action.model);
+					await doReset(ctx, key);
 					return;
-				case "configure":
-					await doConfigure(ctx, action.model);
+				}
+				case "configure": {
+					const key = targetOrDefault(action.model);
+					if (!key) return notifyUnknown(ctx, action.model);
+					await doConfigure(ctx, key);
 					return;
+				}
+				case "budgetShow": {
+					const key = targetOrDefault(action.model);
+					if (!key) return notifyUnknown(ctx, action.model);
+					const entry = state.table.get(key);
+					if (!entry) return notifyUnknown(ctx, action.model);
+					const presets = Object.entries(entry.presets ?? BUDGET_PRESETS)
+						.map(([name, value]) => `${name}=${value}`)
+						.join(", ");
+					ctx.ui.notify(`thermostat: ${key} thinking budget: ${budgetLine(entry)}\npresets: ${presets}`, "info");
+					return;
+				}
 				case "budget": {
-					const presets = state.table.get(action.model)?.presets ?? BUDGET_PRESETS;
+					const key = target(action.model);
+					if (!key) return notifyUnknown(ctx, action.model);
+					const presets = state.table.get(key)?.presets ?? BUDGET_PRESETS;
 					const budget = resolveBudgetValue(action.value, presets);
 					if (budget === undefined) {
 						ctx.ui.notify(
@@ -906,7 +1221,7 @@ export default function (pi: ExtensionAPI) {
 						);
 						return;
 					}
-					await doBudget(ctx, action.model, budget);
+					await doBudget(ctx, key, budget);
 					return;
 				}
 				case "error":

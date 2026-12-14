@@ -22,6 +22,10 @@ providers:
     baseUrl: http://127.0.0.1:8000/v1
     apiKey: change-me
     api: openai-completions
+    # Optional: where the thinking cap rides on the wire. Absent -> top-level
+    # `thinking_budget`; a list of segments deep-sets it at that nested path
+    # (sibling keys preserved); `false` disables budget injection entirely.
+    # thinkingBudgetPath: [custom_params, thinking_budget]
     models:
       # Reasoning profile: thinking selectable, thinking-mode sampling.
       - id: qwen4-reasoning

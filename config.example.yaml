@@ -1,5 +1,7 @@
 # Example role setup for omp-thermostat budget markers in ~/.omp/agent/config.yml.
-# Two shapes; pick one, or keep both (a role named in both gets the override).
+# Three shapes; combine freely: an active preset's roles override top-level
+# modelRoles for the roles it defines, and task.agentModelOverrides wins per
+# role at subagent spawn.
 #
 # Spec grammar per role value: provider/model[:effort][^budgetMarker]
 #   :effort      omp-native thinking level (low..max), routed by omp itself
@@ -33,3 +35,16 @@ task:
     task: myprovider/qwen4-reasoning^balanced
     reviewer: myprovider/qwen4-reasoning:xhigh^complex
     sonic: myprovider/qwen4-fast
+
+# Shape 3: top-level modelRoles, no preset and no overrides. Same marker
+# grammar, but the map is global: every session resolves roles through it and
+# /modelpreset switch never replaces it. Custom roles (e.g. a permission
+# review role) accept the same specs.
+modelRoles:
+  default: myprovider/qwen4-reasoning
+  task: myprovider/qwen4-reasoning^balanced
+  scout: myprovider/qwen4-reasoning^500
+  reviewer: myprovider/qwen4-reasoning:xhigh^complex
+  sonic: myprovider/qwen4-fast
+  # permission-review: myprovider/qwen4-reasoning
+defaultThinkingLevel: high
