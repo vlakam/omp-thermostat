@@ -1,6 +1,6 @@
 {
 	"name": "omp-thermostat",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "Per-model sampling parameter overrides for oh-my-pi (omp): provider-agnostic, persisted in models.yml",
 	"type": "module",
 	"license": "MIT",
