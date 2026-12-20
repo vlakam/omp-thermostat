@@ -32,6 +32,7 @@ import { basename, dirname, join } from "node:path";
 import { isMap, isScalar, isSeq, parse, parseDocument } from "yaml";
 import type { Document, YAMLMap } from "yaml";
 import type { ExtensionAPI, ExtensionCommandContext } from "@oh-my-pi/pi-coding-agent";
+import type { AutocompleteItem } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 
 /** Keys the extension injects without any per-deployment opt-in. */
 export const DEFAULT_SAMPLING_KEYS = ["temperature", "top_p", "top_k", "seed"] as const;
@@ -555,8 +556,7 @@ export function parseCommandArgs(args: string): CommandAction {
 	return { action: "set", model: head, values };
 }
 
-/**
- * Resolve a `/thermostat budget` value against a model's presets: "clear" ->
+/** Resolve a `/thermostat budget` value against a model's presets: "clear" ->
  * null, a preset name -> that name (the cap stays in the presets block), a
  * positive integer token count -> the count; undefined when neither. Pure.
  */
@@ -569,6 +569,370 @@ export function resolveBudgetValue(
 	const num = Number(value);
 	if (Number.isInteger(num) && num > 0) return num;
 	return undefined;
+}
+
+/** Outcome of validating a `/budget` value against a model's presets. */
+export interface BudgetEntryOutcome {
+	ok: boolean;
+	/** The entry to append when ok; undefined when not ok. */
+	entry?: ThermostatBudgetEntryData;
+	/** Human-readable reason when not ok. */
+	message?: string;
+}
+
+/**
+ * Validate a `/budget` value against a model's presets and produce the
+ * `thermostat:budget` entry to append. `value === null` clears the override.
+ * Only a named preset or a positive integer count is accepted. Pure.
+ */
+export function resolveBudgetEntry(
+	modelKey: string,
+	value: string | null,
+	table: Map<string, ModelSampling>,
+): BudgetEntryOutcome {
+	const entry = table.get(modelKey);
+	if (!entry) return { ok: false, message: `"${modelKey}" is not a mapped model` };
+
+	if (value === null) {
+		return { ok: true, entry: { modelId: modelKey, budget: null } };
+	}
+
+	const presets = entry.presets ?? BUDGET_PRESETS;
+	if (presets[value] !== undefined) {
+		return { ok: true, entry: { modelId: modelKey, budget: presets[value], presetName: value } };
+	}
+
+	const num = Number(value);
+	if (Number.isInteger(num) && num > 0) {
+		return { ok: true, entry: { modelId: modelKey, budget: num } };
+	}
+
+	return {
+		ok: false,
+		message: `"${value}" is not a preset (${Object.keys(presets).join("|")}), a positive token count, or "clear"`,
+	};
+}
+
+/** Decision of a `/budget` invocation: what to show, append, or report. */
+export interface BudgetCommandOutcome {
+	action: "show" | "set" | "clear" | "error";
+	/** Resolved table key of the target model, when applicable. */
+	model?: string;
+	/** The `thermostat:budget` entry to append for set/clear. */
+	entry?: ThermostatBudgetEntryData;
+	/** Reason for an error, or the display line for a show. */
+	message?: string;
+}
+
+/**
+ * Parse a `/budget` argument string and decide the action. Grammar (args are
+ * what follows the `budget` command name):
+ *   (empty)                    -> show the current model
+ *   clear | default            -> clear the current model's override
+ *   <preset|count>             -> set the current model's override
+ *   <model> <preset|count>     -> set that model's override
+ *   <model> clear | default    -> clear that model's override
+ * Anything else is an error. `currentModelKey` is the session's current model
+ * resolved to a table key, or undefined when unmapped. Pure.
+ */
+export function decideBudgetCommand(
+	args: string,
+	table: Map<string, ModelSampling>,
+	currentModelKey: string | undefined,
+): BudgetCommandOutcome {
+	const parts = args.trim().split(/\s+/).filter(s => s !== "");
+
+	if (parts.length === 0) {
+		if (currentModelKey === undefined) {
+			return { action: "error", message: "no current model and no model given" };
+		}
+		return { action: "show", model: currentModelKey };
+	}
+
+	if (parts.length === 1) {
+		const token = parts[0];
+		if (currentModelKey === undefined) {
+			return { action: "error", message: "no current model and no model given" };
+		}
+		const value = token === "clear" || token === "default" ? null : token;
+		const r = resolveBudgetEntry(currentModelKey, value, table);
+		if (!r.ok) return { action: "error", message: r.message };
+		return {
+			action: r.entry!.budget === null ? "clear" : "set",
+			model: currentModelKey,
+			entry: r.entry,
+		};
+	}
+
+	if (parts.length === 2) {
+		const key = resolveModelKey(table, undefined, parts[0]);
+		if (key === undefined) {
+			return { action: "error", message: `"${parts[0]}" is not a mapped model` };
+		}
+		const token = parts[1];
+		const value = token === "clear" || token === "default" ? null : token;
+		const r = resolveBudgetEntry(key, value, table);
+		if (!r.ok) return { action: "error", message: r.message };
+		return {
+			action: r.entry!.budget === null ? "clear" : "set",
+			model: key,
+			entry: r.entry,
+		};
+	}
+
+	return { action: "error", message: `budget takes at most a model and a value. ${USAGE}` };
+}
+
+/**
+ * Route the `budget` subcommand of a `/thermostat ...` invocation onto the shared
+ * /budget grammar. Returns the decideBudgetCommand outcome when the first token is
+ * `budget` (the remaining args are delegated), or undefined when this is not a budget
+ * invocation (show/reset/configure/set still go through the legacy parseCommandArgs).
+ * This keeps `/thermostat budget tight`, `/thermostat budget clear`, and
+ * `/thermostat budget m1 default` behaving exactly like `/budget tight`, `/budget clear`,
+ * and `/budget m1 default`. Pure.
+ */
+export function thermostatBudgetRoute(
+	args: string,
+	table: Map<string, ModelSampling>,
+	currentModelKey: string | undefined,
+): BudgetCommandOutcome | undefined {
+	const parts = args.trim().split(/\s+/).filter(s => s !== "");
+	if (parts[0] !== "budget") return undefined;
+	if (parts.length === 2) {
+		const key = resolveModelKey(table, undefined, parts[1]);
+		if (key !== undefined) return { action: "show", model: key };
+	}
+	return decideBudgetCommand(parts.slice(1).join(" "), table, currentModelKey);
+}
+
+/**
+ * The effective thinking-budget line for a model: the session (branch-local)
+ * override when present, else the models.yml default with its source, else
+ * "none declared". Pure.
+ */
+export function effectiveBudgetLine(entry: ModelSampling | undefined, sessionBudget: number | undefined): string {
+	if (sessionBudget !== undefined) return `${sessionBudget} [session]`;
+	if (entry && entry.budget !== null) {
+		return `${entry.budgetName ? `${entry.budgetName} (${entry.budget})` : entry.budget} [models.yml]`;
+	}
+	return "none declared";
+}
+
+/**
+ * Slash-argument completions for `/budget`: token-position-aware suggestions.
+ *   token 0: the current model's preset names plus `clear` and `default`,
+ *     followed by every mapped model key so the explicit-model syntax is
+ *     discoverable;
+ *   token 1: only when token 0 resolved to a model — that model's presets plus
+ *     `clear` and `default`;
+ *   beyond that: nothing.
+ * `currentModelKey` is the session's current model resolved to a table key.
+ * Pure: returns null when nothing matches at the cursor.
+ */
+export function budgetCompletions(
+	args: string,
+	table: Map<string, ModelSampling>,
+	currentModelKey: string | undefined,
+): AutocompleteItem[] | null {
+	const trimmed = args.trimStart();
+	const parts = trimmed === "" ? [] : trimmed.split(/\s+/);
+	const cursor = parts.length === 0 ? 0 : parts.length - 1;
+	const partial = parts.length === 0 ? "" : parts[cursor];
+
+	let targetKey: string | undefined;
+	if (cursor === 0) {
+		targetKey = currentModelKey;
+	} else if (cursor === 1 && parts.length >= 2) {
+		targetKey = resolveModelKey(table, undefined, parts[0]);
+	} else {
+		return null;
+	}
+
+	const items: AutocompleteItem[] = [];
+	if (targetKey !== undefined) {
+		const entry = table.get(targetKey);
+		const presets = entry?.presets ?? BUDGET_PRESETS;
+		for (const [name, tokens] of Object.entries(presets)) {
+			if (!name.startsWith(partial)) continue;
+			items.push({ value: name, label: name, description: `${tokens} tokens` });
+		}
+	}
+	if ("clear".startsWith(partial)) {
+		items.push({ value: "clear", label: "clear", description: "remove this branch's budget override" });
+	}
+	if ("default".startsWith(partial)) {
+		items.push({ value: "default", label: "default", description: "remove this branch's budget override" });
+	}
+	// At the first argument slot, also offer every mapped model so users can
+	// discover the explicit-model syntax (`<model> <preset|tokens>`). Preset-first
+	// ordering is preserved above; model rows carry the budget-line description.
+	if (cursor === 0) {
+		for (const [key, entry] of table) {
+			if (!key.startsWith(partial)) continue;
+			items.push({ value: key, label: key, description: budgetLine(entry) });
+		}
+	}
+	return items.length > 0 ? items : null;
+}
+
+/**
+ * Per-session budget entry data: appended to the session branch to record a
+ * thinking-budget override for one model. `budget` is the resolved token count
+ * (preset or explicit); `presetName` is present when the entry came from a
+ * named preset. `null` budget means "clear the override".
+ */
+export interface ThermostatBudgetEntryData {
+	modelId: string;
+	budget: number | null;
+	presetName?: string;
+}
+
+/**
+ * Replay a list of session budget entries into a lookup map. Last entry wins;
+ * a `null` budget deletes the model's override. Pure.
+ */
+export function replaySessionBudgets(entries: ThermostatBudgetEntryData[]): Map<string, number> {
+	const map = new Map<string, number>();
+	for (const entry of entries) {
+		if (entry.budget === null) {
+			map.delete(entry.modelId);
+		} else {
+			map.set(entry.modelId, entry.budget);
+		}
+	}
+	return map;
+}
+
+/**
+ * Resolve the thinking budget for a model in a provider request: subagent
+ * override wins, then session budget, then models.yml default. Pure.
+ */
+export function resolveSessionBudget(
+	table: Map<string, ModelSampling>,
+	sessionBudgets: Map<string, number>,
+	modelKey: string,
+	_body: Record<string, unknown>,
+	override?: number,
+): number | undefined {
+	const entry = table.get(modelKey);
+	if (!entry) return undefined;
+
+	// Priority: subagent override > session budget > model default
+	const cap = override ?? sessionBudgets.get(modelKey) ?? entry.budget;
+	return cap === null ? undefined : cap;
+}
+
+/** The four `/thermostat` subcommands with one-line descriptions (completion rows). */
+const SUBCOMMANDS: ReadonlyArray<{ value: string; description: string }> = [
+	{ value: "show", description: "show mapped models and selected budgets (optionally one model)" },
+	{ value: "configure", description: "sampling form for one model (default: the session model)" },
+	{ value: "budget", description: "show or set a model's thinking budget: preset, token count, or clear" },
+	{ value: "reset", description: "remove a model's sampling block from models.yml" },
+];
+
+/** The current thinking-budget line for a table entry, e.g. `balanced (4000) [selected]`. */
+function budgetLine(entry: ModelSampling): string {
+	return entry.budget !== null
+		? `${entry.budgetName ? `${entry.budgetName} (${entry.budget})` : entry.budget}${
+				entry.budgetSource === "selected" ? " [selected]" : entry.budgetSource === "default" ? " [models.yml]" : ""
+			}`
+		: "none declared";
+}
+
+/** One-line range hint for a sampling key from KEY_RANGES; generic when unlisted. */
+function keyRangeDescription(key: string): string {
+	const range = KEY_RANGES[key];
+	if (!range) return "sampling value";
+	const bounds = [
+		range.min !== undefined ? `min ${range.min}` : "",
+		range.max !== undefined ? `max ${range.max}` : "",
+	].filter(Boolean).join(", ");
+	return bounds ? `${bounds}, step ${range.step}` : `step ${range.step}`;
+}
+
+/**
+ * Slash-argument completions for `/thermostat`: token-position-aware
+ * suggestions for the args typed after the command. Only the token under the
+ * cursor completes, prefix-matched on `value`; null when nothing matches.
+ *   token 0: the four subcommands, then mapped models (the `set` form targets
+ *     a model at this position);
+ *   model slot (second token of `show`/`configure`/`budget`/`reset`): mapped
+ *     table keys, described by their current budget line;
+ *   `budget` third token: that model's preset names plus `clear`, described by
+ *     their token count, `state` marking the currently selected preset;
+ *   `set` form after the model: the allowed sampling keys as `key=` pairs,
+ *     the same key list the configure flow writes.
+ * Pure: everything needed comes from the arguments.
+ */
+export function thermostatCompletions(
+	args: string,
+	table: Map<string, ModelSampling>,
+	allowed: readonly string[],
+): AutocompleteItem[] | null {
+	const trimmed = args.trimStart();
+	const parts = trimmed === "" ? [] : trimmed.split(/\s+/);
+	const cursor = parts.length === 0 ? 0 : parts.length - 1;
+	const partial = parts.length === 0 ? "" : parts[cursor];
+	const head = cursor > 0 ? parts[cursor - 1] : undefined;
+
+	const modelItems = (): AutocompleteItem[] =>
+		[...table]
+			.filter(([key]) => key.startsWith(partial))
+			.map(([key, entry]) => ({ value: key, label: key, description: budgetLine(entry) }));
+
+	if (cursor === 0) {
+		const items: AutocompleteItem[] = [
+			...SUBCOMMANDS.filter(s => s.value.startsWith(partial)).map(s => ({
+				value: s.value,
+				label: s.value,
+				description: s.description,
+			})),
+			...modelItems(),
+		];
+		return items.length > 0 ? items : null;
+	}
+
+	const head0 = parts[0];
+	if (head0 === "budget") {
+		if (cursor === 1) {
+			const items = modelItems();
+			return items.length > 0 ? items : null;
+		}
+		if (cursor === 2) {
+			const key = head !== undefined ? resolveModelKey(table, undefined, head) : undefined;
+			if (key === undefined) return null;
+			const entry = table.get(key)!;
+			const presets = entry.presets ?? BUDGET_PRESETS;
+			const items: AutocompleteItem[] = [];
+			for (const [name, tokens] of Object.entries(presets)) {
+				if (!name.startsWith(partial)) continue;
+				items.push({
+					value: name,
+					label: name,
+					description: `${tokens} tokens`,
+					...(entry.budgetSource === "selected" && entry.budgetName === name ? { state: "selected" } : {}),
+				});
+			}
+			if ("clear".startsWith(partial)) {
+				items.push({ value: "clear", label: "clear", description: "remove the selected thinking budget" });
+			}
+			return items.length > 0 ? items : null;
+		}
+		return null;
+	}
+	if (head0 === "show" || head0 === "configure" || head0 === "reset") {
+		if (cursor !== 1) return null;
+		const items = modelItems();
+		return items.length > 0 ? items : null;
+	}
+
+	// `set` form: <model> key=value … — every token after the model is a pair.
+	const keyPart = partial.split("=")[0];
+	const items = allowed
+		.filter(key => key.startsWith(keyPart))
+		.map(key => ({ value: `${key}=`, label: key, description: keyRangeDescription(key) }));
+	return items.length > 0 ? items : null;
 }
 
 function escapeHtml(value: string): string {
@@ -847,10 +1211,138 @@ const modelsPath = () =>
 /** Extension state (selected budgets, spawn-recorded caps): next to models.yml. */
 const statePath = () => join(dirname(modelsPath()), "thermostat.json");
 
+/**
+ * Check whether budget injection should proceed for a model entry: provider
+ * not disabled, no existing budget on wire, and engagement signals allow it.
+ * Mirrors the logic in computeThinkingBudget. Pure.
+ */
+function checkEngagementAndExistingBudget(entry: ModelSampling, body: Record<string, unknown>): boolean {
+	// Provider disabled budget injection entirely.
+	if (entry.budgetPath === false) return false;
+	// An explicit budget already on the wire wins, wherever the provider puts it.
+	const existing =
+		entry.budgetPath === undefined
+			? (typeof body.thinking_budget === "number" ? body.thinking_budget : undefined)
+			: getBudgetAt(body, entry.budgetPath);
+	if (existing !== undefined) return false;
+
+	const ctk = body.chat_template_kwargs;
+	const kwargs =
+		ctk && typeof ctk === "object" && !Array.isArray(ctk) ? (ctk as Record<string, unknown>) : undefined;
+	const reasoning =
+		body.reasoning && typeof body.reasoning === "object" && !Array.isArray(body.reasoning)
+			? (body.reasoning as Record<string, unknown>)
+			: undefined;
+	// Engagement dialects across engines: top-level and chat-template kwargs
+	// effort/boolean switches, plus nested `reasoning.effort`. An explicit off
+	// signal ("none", false) wins over any positive one in any position.
+	const onOff = (v: unknown): "on" | "off" | undefined => (v === true ? "on" : v === false ? "off" : undefined);
+	const effort = (v: unknown): "on" | "off" | undefined =>
+		typeof v === "string" ? (v === "none" ? "off" : "on") : undefined;
+	const signals = [
+		effort(body.reasoning_effort),
+		effort(kwargs?.reasoning_effort),
+		effort(reasoning?.effort),
+		onOff(body.enable_thinking),
+		onOff(kwargs?.enable_thinking),
+		onOff(body.thinking),
+		onOff(kwargs?.thinking),
+	];
+	// Off signal present or no on signal: skip injection.
+	return !signals.includes("off") && signals.includes("on");
+}
+
+/** Format sampling values as `key=value` pairs, or "(none)" when empty. */
+function fmtValues(values: Record<string, number>): string {
+	return Object.entries(values)
+		.map(([k, v]) => `${k}=${v}`)
+		.join(", ") || "(none)";
+}
+
+/** One-line description of a model entry for the `show` output. */
+function describeEntry(id: string, entry: ModelSampling): string {
+	return `${id}: ${fmtValues(entry.values)}${entry.whitelist ? ` | whitelist: ${entry.whitelist.join(", ")}` : ""}${
+		entry.budget !== null ? ` | thinking budget: ${budgetLine(entry)}` : ""
+	}`;
+}
+
+/** Inputs for {@link formatThermostatShow}: all data, no host dependencies. */
+export interface ShowFormatInput {
+	modelsPath: string;
+	statePath: string;
+	allowed: ReadonlySet<string>;
+	table: ReadonlyMap<string, ModelSampling>;
+	subs: ReadonlyMap<string, SubagentBudget>;
+	model?: string;
+}
+
+/**
+ * Build the `/thermostat show` output as distinct rows: a header, then one
+ * section per model with indented details (sampling, whitelist, budget), and
+ * a subagents section if any exist. Pure.
+ */
+export function formatThermostatShow(input: ShowFormatInput): string[] {
+	const lines: string[] = ["thermostat — per-model sampling", ""];
+	
+	if (input.model) {
+		const key = resolveModelKey(input.table, undefined, input.model);
+		const entry = key !== undefined ? input.table.get(key) : undefined;
+		if (entry) {
+			lines.push(key!, "");
+			lines.push(`  sampling: ${fmtValues(entry.values)}`);
+			if (entry.whitelist) {
+				lines.push(`  whitelist: ${entry.whitelist.join(", ")}`);
+			}
+			if (entry.budget !== null) {
+				lines.push(`  budget: ${budgetLine(entry)}`);
+			}
+			lines.push("");
+			lines.push(
+				`  presets: ${Object.entries(entry.presets ?? BUDGET_PRESETS)
+					.map(([name, value]) => `${name}=${value}`)
+					.join(", ")}`,
+			);
+		} else {
+			lines.push(`${input.model}: no sampling values mapped`);
+		}
+		return lines;
+	}
+	
+	if (input.table.size === 0) {
+		lines.push("(no models mapped)");
+	} else {
+		for (const [id, entry] of input.table) {
+			lines.push(id, "");
+			lines.push(`  sampling: ${fmtValues(entry.values)}`);
+			if (entry.whitelist) {
+				lines.push(`  whitelist: ${entry.whitelist.join(", ")}`);
+			}
+			if (entry.budget !== null) {
+				lines.push(`  budget: ${budgetLine(entry)}`);
+			}
+			lines.push(""); // blank line after each model
+		}
+	}
+	
+	if (input.subs.size > 0) {
+		lines.push("subagents:");
+		for (const [agent, sub] of input.subs) {
+			const budgetStr = sub.name ? `${sub.name} (${sub.budget})` : `${sub.budget}`;
+			lines.push(`  ${agent}: ${sub.model}, ${budgetStr}`);
+		}
+	}
+	
+	return lines;
+}
+
 export default function (pi: ExtensionAPI) {
 	let state: TableResult = { table: new Map(), allowed: new Set(DEFAULT_SAMPLING_KEYS) };
 	let subs = new Map<string, SubagentBudget>();
 	let cacheStamp = { models: 0, state: 0 };
+	/** Active session budget overrides: modelKey → resolved token count. */
+	let activeSessionBudgets = new Map<string, number>();
+	/** The session's current model resolved to a table key; cached for `/budget` completions. */
+	let currentModelKey: string | undefined;
 
 	const log: LogFn = (msg, meta) => {
 		try {
@@ -864,7 +1356,8 @@ export default function (pi: ExtensionAPI) {
 		try {
 			const built = buildTable(readFileSync(modelsPath(), "utf8"), log);
 			const recorded = readState(statePath());
-			applySelections(built.table, recorded.models, log);
+			// Main-session budget overrides are branch-local `thermostat:budget` entries,
+			// not persisted in thermostat.json; the table carries only the models.yml defaults.
 			state = built;
 			subs = new Map(Object.entries(recorded.subagents));
 			log("thermostat: loaded sampling table", {
@@ -885,7 +1378,69 @@ export default function (pi: ExtensionAPI) {
 		const state_ = fileMtime(statePath());
 		if (models !== cacheStamp.models || state_ !== cacheStamp.state) reload();
 	};
+
+	/**
+	 * Rebuild the active session budget map from the current branch's
+	 * thermostat:budget entries. Called on session lifecycle events.
+	 */
+	const rebuildSessionBudgets = (ctx: { sessionManager?: { getBranch(): unknown[] } }) => {
+		try {
+			const branch = ctx.sessionManager?.getBranch();
+			if (!Array.isArray(branch)) {
+				activeSessionBudgets = new Map();
+				return;
+			}
+			const entries = branch.filter((entry): entry is { customType: string; data: ThermostatBudgetEntryData } =>
+				typeof entry === "object" &&
+				entry !== null &&
+				"customType" in entry &&
+				entry.customType === "thermostat:budget" &&
+				"data" in entry &&
+				typeof entry.data === "object" &&
+				entry.data !== null &&
+				"modelId" in entry.data &&
+				typeof entry.data.modelId === "string" &&
+				"budget" in entry.data &&
+				(typeof entry.data.budget === "number" || entry.data.budget === null)
+			);
+			activeSessionBudgets = replaySessionBudgets(entries.map(e => e.data));
+			log("thermostat: rebuilt session budgets", { count: activeSessionBudgets.size });
+		} catch (e) {
+			activeSessionBudgets = new Map();
+			log("thermostat: failed to rebuild session budgets", { error: String(e) });
+		}
+	};
+
+	/** Cache the session's current model as a table key (best-effort; completions use it). */
+	const setCurrentModelKey = (ctx: { models?: { current(): { provider?: string; id?: string } | undefined } }) => {
+		try {
+			const cur = ctx.models?.current();
+			currentModelKey = cur !== undefined ? resolveModelKey(state.table, cur.provider as string, cur.id as string) : undefined;
+		} catch {
+			/* ctx.models unavailable on this event */
+		}
+	};
+
 	reload();
+
+	// Register session lifecycle hooks to rebuild budget state and cache the current model.
+	pi.on("session_start", (_event, ctx) => {
+		rebuildSessionBudgets(ctx);
+		setCurrentModelKey(ctx);
+	});
+	pi.on("session_switch", (_event, ctx) => {
+		rebuildSessionBudgets(ctx);
+		setCurrentModelKey(ctx);
+	});
+	pi.on("session_tree", (_event, ctx) => {
+		rebuildSessionBudgets(ctx);
+		setCurrentModelKey(ctx);
+	});
+	pi.on("session_shutdown", () => {
+		activeSessionBudgets = new Map();
+		currentModelKey = undefined;
+		log("thermostat: cleared session budgets on shutdown");
+	});
 
 	pi.on("before_provider_request", (event, ctx) => {
 		refresh();
@@ -911,19 +1466,22 @@ export default function (pi: ExtensionAPI) {
 			}
 			const override = sub && sub.model === model ? sub.budget : undefined;
 			const out = applyToBody(body, entry, state.allowed);
-			const budget = computeThinkingBudget(entry, body as Record<string, unknown>, override);
-			if (out === undefined && budget === undefined) return;
+			// Resolve budget with session budget priority: subagent override > session budget > models.yml default
+			const budget = key !== undefined ? resolveSessionBudget(state.table, activeSessionBudgets, key, body as Record<string, unknown>, override) : undefined;
+			// Apply engagement signal and existing budget checks (from computeThinkingBudget)
+			const finalBudget = budget !== undefined && checkEngagementAndExistingBudget(entry, body as Record<string, unknown>) ? budget : undefined;
+			if (out === undefined && finalBudget === undefined) return;
 			const base = out ?? { ...(body as Record<string, unknown>) };
-			if (budget === undefined) {
+			if (finalBudget === undefined) {
 				const keys = Object.keys(computeInjection(entry, state.allowed));
 				log("thermostat: injected sampling params", { model, keys });
 				return base;
 			}
 			const path = entry.budgetPath;
-			const result = path !== false && path !== undefined ? setBudgetAt(base, path, budget) : { ...base, thinking_budget: budget };
+			const result = path !== false && path !== undefined ? setBudgetAt(base, path, finalBudget) : { ...base, thinking_budget: finalBudget };
 			log("thermostat: injected thinking budget", {
 				model,
-				thinking_budget: budget,
+				thinking_budget: finalBudget,
 				path: path !== false && path !== undefined ? path.join(".") : "thinking_budget",
 			});
 			return result;
@@ -981,20 +1539,6 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	const fmtValues = (values: Record<string, number>): string =>
-		Object.entries(values)
-			.map(([k, v]) => `${k}=${v}`)
-			.join(", ") || "(none)";
-
-	const describeEntry = (id: string, entry: ModelSampling): string =>
-		`${id}: ${fmtValues(entry.values)}${entry.whitelist ? ` | whitelist: ${entry.whitelist.join(", ")}` : ""}${
-			entry.budget !== null
-				? ` | thinking budget: ${entry.budgetName ? `${entry.budgetName} (${entry.budget})` : entry.budget}${
-						entry.budgetSource === "selected" ? " [selected]" : entry.budgetSource === "default" ? " [models.yml]" : ""
-					}`
-				: ""
-		}`;
-
 	const notifyError = (ctx: ExtensionCommandContext, e: unknown) => {
 		ctx.ui.notify(`thermostat: ${e instanceof Error ? e.message : String(e)}`, "error");
 	};
@@ -1008,39 +1552,10 @@ export default function (pi: ExtensionAPI) {
 		);
 	};
 
-	const budgetLine = (entry: ModelSampling): string =>
-		entry.budget !== null
-			? `${entry.budgetName ? `${entry.budgetName} (${entry.budget})` : entry.budget}${
-					entry.budgetSource === "selected" ? " [selected]" : entry.budgetSource === "default" ? " [models.yml]" : ""
-				}`
-			: "none declared";
-
 	const doShow = (ctx: ExtensionCommandContext, model?: string) => {
-		const lines: string[] = [
-			`thermostat — per-model sampling (source: ${modelsPath()}, budgets: ${statePath()})`,
-			`allowed keys: ${[...state.allowed].join(", ")}`,
-		];
-		if (model) {
-			const key = resolveModelKey(state.table, undefined, model);
-			const entry = key !== undefined ? state.table.get(key) : undefined;
-			lines.push(entry ? describeEntry(key!, entry) : `${model}: no sampling values mapped`);
-			if (entry) {
-				lines.push(
-					`presets: ${Object.entries(entry.presets ?? BUDGET_PRESETS)
-						.map(([name, value]) => `${name}=${value}`)
-						.join(", ")}`,
-				);
-			}
-		} else {
-			if (state.table.size === 0) lines.push("(no models mapped)");
-			for (const [id, entry] of state.table) lines.push(describeEntry(id, entry));
-			for (const [agent, sub] of subs) {
-				lines.push(
-					`subagent ${agent}: ${sub.model} thinking budget: ${sub.name ? `${sub.name} (${sub.budget})` : sub.budget}`,
-				);
-			}
-		}
-		ctx.ui.notify(lines.join("\n"), "info");
+		// Deliver via notify (a chat notice card) instead of the setWidget frame:
+		// the fork's webview drops setWidget silently, and notify is the proven path.
+		ctx.ui.notify(formatThermostatShow({ ...state, modelsPath: modelsPath(), statePath: statePath(), subs, model }).join("\n"), "info");
 	};
 
 	const doSet = async (ctx: ExtensionCommandContext, model: string, values: Record<string, number>) => {
@@ -1070,22 +1585,64 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	const doBudget = async (ctx: ExtensionCommandContext, model: string, budget: string | number | null) => {
+	/** Append a `thermostat:budget` entry to the session branch and update the live map. */
+	const appendBudgetEntry = (ctx: ExtensionCommandContext, entry: ThermostatBudgetEntryData) => {
 		try {
-			setBudgetSelection(statePath(), model, budget);
-			reload();
-			log("thermostat: wrote budget selection", { model, budget });
+			pi.appendEntry("thermostat:budget", entry);
+			// Update the live session map so the change takes effect on the next request.
+			if (entry.budget === null) {
+				activeSessionBudgets.delete(entry.modelId);
+			} else {
+				activeSessionBudgets.set(entry.modelId, entry.budget);
+			}
+			log("thermostat: appended budget entry", {
+				model: entry.modelId,
+				budget: entry.budget,
+				presetName: entry.presetName,
+			});
 			ctx.ui.notify(
-				budget === null
-					? `thermostat: removed selected thinking budget for ${model}`
-					: typeof budget === "string"
-						? `thermostat: ${model} thinking budget → preset "${budget}" (written to ${statePath()})`
-						: `thermostat: ${model} thinking_budget → ${budget} (written to ${statePath()})`,
+				entry.budget === null
+					? `thermostat: cleared thinking budget override for ${entry.modelId}`
+					: entry.presetName
+						? `thermostat: ${entry.modelId} thinking budget → preset "${entry.presetName}" (${entry.budget} tokens)`
+						: `thermostat: ${entry.modelId} thinking_budget → ${entry.budget} tokens`,
 				"info",
 			);
 		} catch (e) {
 			notifyError(ctx, e);
 		}
+	};
+
+	/** Apply a shared budget decision: show the line, append the entry, or report the error. */
+	const applyBudgetOutcome = (outcome: BudgetCommandOutcome, ctx: ExtensionCommandContext) => {
+		switch (outcome.action) {
+			case "show": {
+				const entry = state.table.get(outcome.model!);
+				const line = effectiveBudgetLine(entry, activeSessionBudgets.get(outcome.model!));
+				const presets = entry
+					? Object.entries(entry.presets ?? BUDGET_PRESETS)
+							.map(([name, value]) => `${name}=${value}`)
+							.join(", ")
+					: "";
+				ctx.ui.notify(`thermostat: ${outcome.model} thinking budget: ${line}\npresets: ${presets}`, "info");
+				return;
+			}
+			case "set":
+			case "clear":
+				appendBudgetEntry(ctx, outcome.entry!);
+				return;
+			case "error":
+				ctx.ui.notify(`thermostat: ${outcome.message}`, "error");
+				return;
+		}
+	};
+
+	/** Shared `/budget` handler: resolve the current model, decide, then show or append. */
+	const handleBudgetCommand = (args: string, ctx: ExtensionCommandContext) => {
+		refresh();
+		const cur = ctx.models.current();
+		currentModelKey = cur !== undefined ? resolveModelKey(state.table, cur.provider, cur.id) : undefined;
+		applyBudgetOutcome(decideBudgetCommand(args, state.table, currentModelKey), ctx);
 	};
 
 	const writeConfigured = async (ctx: ExtensionCommandContext, model: string, values: Record<string, number>) => {
@@ -1163,14 +1720,39 @@ export default function (pi: ExtensionAPI) {
 		await writeConfigured(ctx, model, values);
 	};
 
+	pi.registerCommand("budget", {
+		description:
+			"Set or clear a model's session-local thinking budget: <preset|tokens> | clear | default | <model> <preset|tokens> | <model> clear",
+		getArgumentCompletions: (argumentPrefix: string) => {
+			refresh();
+			return budgetCompletions(argumentPrefix, state.table, currentModelKey);
+		},
+		handler: async (args: string, ctx: ExtensionCommandContext) => {
+			handleBudgetCommand(args, ctx);
+		},
+	});
+
 	pi.registerCommand("thermostat", {
 		description:
 			"Per-model sampling (models.yml) and selected thinking budgets (thermostat.json): show [model] | <model> key=value … | reset <model> | configure [model] | budget [model] [preset|tokens|clear]",
+		getArgumentCompletions: (argumentPrefix: string) => {
+			refresh();
+			return thermostatCompletions(argumentPrefix, state.table, [...state.allowed]);
+		},
 		handler: async (args: string, ctx: ExtensionCommandContext) => {
 			refresh();
+			// Route `/thermostat budget ...` through the shared /budget grammar so it behaves
+			// exactly like `/budget ...` (current-model preset/clear, explicit-model value/clear).
+			const cur = ctx.models.current();
+			const currentKey = cur !== undefined ? resolveModelKey(state.table, cur.provider, cur.id) : undefined;
+			const budgetOutcome = thermostatBudgetRoute(args, state.table, currentKey);
+			if (budgetOutcome !== undefined) {
+				applyBudgetOutcome(budgetOutcome, ctx);
+				return;
+			}
 			const action = parseCommandArgs(args);
 			const target = (model: string): string | undefined => resolveModelKey(state.table, undefined, model);
-			// Bare `configure`/`budget` fall back to the session's current model.
+			// Bare `configure` falls back to the session's current model.
 			const targetOrDefault = (model: string | undefined): string | undefined => {
 				if (model !== undefined) return target(model);
 				const cur = ctx.models.current();
@@ -1196,32 +1778,6 @@ export default function (pi: ExtensionAPI) {
 					const key = targetOrDefault(action.model);
 					if (!key) return notifyUnknown(ctx, action.model);
 					await doConfigure(ctx, key);
-					return;
-				}
-				case "budgetShow": {
-					const key = targetOrDefault(action.model);
-					if (!key) return notifyUnknown(ctx, action.model);
-					const entry = state.table.get(key);
-					if (!entry) return notifyUnknown(ctx, action.model);
-					const presets = Object.entries(entry.presets ?? BUDGET_PRESETS)
-						.map(([name, value]) => `${name}=${value}`)
-						.join(", ");
-					ctx.ui.notify(`thermostat: ${key} thinking budget: ${budgetLine(entry)}\npresets: ${presets}`, "info");
-					return;
-				}
-				case "budget": {
-					const key = target(action.model);
-					if (!key) return notifyUnknown(ctx, action.model);
-					const presets = state.table.get(key)?.presets ?? BUDGET_PRESETS;
-					const budget = resolveBudgetValue(action.value, presets);
-					if (budget === undefined) {
-						ctx.ui.notify(
-							`thermostat: budget "${action.value}" is not a preset (${Object.keys(presets).join("|")}), a positive token count, or "clear".`,
-							"error",
-						);
-						return;
-					}
-					await doBudget(ctx, key, budget);
 					return;
 				}
 				case "error":

@@ -25,13 +25,16 @@ From a checkout of this repo, `./install-local-testing.sh` rsyncs the working tr
 ## Usage
 
 ```
+/budget                           # show the current model's effective cap and its source
+/budget <preset|count>            # set this session branch's cap for the current model
+/budget clear                     # remove this branch's override; the model's models.yml default applies
+/budget <model> <preset|count>    # same as above, for an explicit model
+/budget <model> clear             # remove that model's override on this branch
+/thermostat budget …              # alias for /budget (same handler, backward compatible)
 /thermostat show [model]          # list all overrides, or one model's
 /thermostat <model> key=value …   # set overrides (applies immediately, persists)
 /thermostat reset <model>         # remove a model's overrides
 /thermostat configure [model]     # interactive form (TUI / ACP); bare form uses the session model
-/thermostat budget [model]        # show the current cap; bare shows the session model's
-/thermostat budget <model> <preset|tokens|clear>
-                                  # thinking-token cap (config preset, any positive count, or clear)
 ```
 
 In headless contexts (no interactive UI) `configure` prints the `key=value` grammar instead of opening a form.
@@ -78,13 +81,14 @@ A per-model `thinkingBudget:` cap is injected as top-level `thinking_budget` whe
           complex: 2000
 ```
 
-Set a cap with the command — a preset name, any positive token count, or `clear` to remove the selection:
+Set a cap with `/budget` — a preset name, any positive token count, or `clear` to remove the selection:
 
 ```
-/thermostat budget some-model balanced
+/budget some-model balanced
+/budget 500
 ```
 
-A preset name is stored as the name, so its number lives only in the presets block; a count is stored literally. The selection lands in the extension's own state file (`thermostat.json` next to `models.yml` in the agent directory), not in `models.yml`; `show` echoes it as `tight (500) [selected]`.
+Selecting a preset records its resolved token count for the active session branch. Set the preset again after changing its count in `models.yml`. Thermostat restores the branch’s selection when reopening the session or navigating its history. When upgrading from global selections in `thermostat.json`, set the desired budget with `/budget` on each branch that needs an override. `/thermostat budget <model>` shows that model’s effective value.
 
 A model entry may also declare a default cap in `models.yml` (`thinkingBudget: balanced`, or a positive count); it is injected while no selection exists and `show` tags it `[models.yml]`. `thinkingBudget:` accepts a preset name in the file too — injection resolves the name against the entry's presets, so a role entry can declare `thinkingBudget: tight` with no duplicated number.
 
@@ -105,7 +109,9 @@ The marker is `^`, not `:`: omp owns `:` for its native `:thinkingLevel` (`low`�
 
 When a child spawns with such a spec, the extension sees it at `before_subagent_spawn` — before omp resolves the model — strips the marker so routing uses the plain selector, and records the resolved cap for the child's requests. Every request of that subagent session (`ctx.agent.name`) on the mapped wire model then gets the marker's cap instead of the model entry's. Re-spawning without the marker clears the recorded cap. `/thermostat show` echoes the recorded caps. A spec whose model is unmapped in `models.yml` keeps the marker and fails omp's resolution loudly — no silent passthrough.
 
-The marker is a dispatch-time mechanism for children: the main session has no spawn event, so a marker on `modelRoles.default` — or on whatever role the main session runs under — is not applied there. For the main session, declare the cap on the model entry (`thinkingBudget:`, see [Configuration](#configuration)) or select one with `/thermostat budget`.
+Subagents do **not** inherit the parent session's `/budget` override: a child's cap comes only from its own role spec's `^marker` or the model entry's `thinkingBudget:` default, exactly as before.
+
+The marker is a dispatch-time mechanism for children: the main session has no spawn event, so a marker on `modelRoles.default` — or on whatever role the main session runs under — is not applied there. For the main session, declare the cap on the model entry (`thinkingBudget:`, see [Configuration](#configuration)) or select one with `/budget`.
 
 Keep the marker on the role, not on a per-call model: omp refuses a per-call `model` that conflicts with an `agentModelOverrides` entry for the same role (and per-call selectors only accept omp's own `:level` grammar anyway).
 

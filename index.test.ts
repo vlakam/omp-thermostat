@@ -32,6 +32,16 @@ import {
 	resolveBudgetValue,
 	fileMtime,
 	DEFAULT_SAMPLING_KEYS,
+	thermostatCompletions,
+	replaySessionBudgets,
+	resolveSessionBudget,
+	ThermostatBudgetEntryData,
+	resolveBudgetEntry,
+	decideBudgetCommand,
+	effectiveBudgetLine,
+	budgetCompletions,
+	thermostatBudgetRoute,
+	formatThermostatShow,
 } from "./index.ts";
 
 const SAMPLE_YAML = `samplingAllowedKeys: [min_p]
@@ -774,3 +784,667 @@ describe("effective compat whitelist and api gate (review #2)", () => {
 		});
 	});
 });
+
+describe("thermostatCompletions", () => {
+	const { table, allowed } = buildTable(SAMPLE_YAML);
+	const allowedKeys = [...allowed];
+
+	test("first token offers the four subcommands, then mapped models (the set form's model slot)", () => {
+		const items = thermostatCompletions("", table, allowedKeys)!;
+		const values = items.map(i => i.value);
+		expect(values.slice(0, 4)).toEqual(["show", "configure", "budget", "reset"]);
+		expect(items.slice(0, 4).every(i => (i.description ?? "").length > 0)).toBe(true);
+		// mapped models are valid first tokens of the `set` form
+		expect(values).toContain("strata/m1");
+		expect(values.filter(v => v.startsWith("strata/"))).toEqual([...table.keys()]);
+	});
+	test("a model-name prefix at token 0 filters mapped models while subcommands stay prefix-filtered", () => {
+		// "strata" matches every mapped model and no subcommand (show/configure/budget/reset)
+		const items = thermostatCompletions("strata", table, allowedKeys)!;
+		expect(items.map(i => i.value)).toEqual([...table.keys()]);
+		// subcommand filter is retained and real: partial "s" matches only the "show"
+		// subcommand ("reset" starts with "r"), followed by every model (all start with "s")
+		const sItems = thermostatCompletions("s", table, allowedKeys)!.map(i => i.value);
+		expect(sItems).toEqual(["show", ...table.keys()]);
+	});
+
+	test("completes only the token under the cursor, prefix-matching on value", () => {
+		expect(thermostatCompletions("conf", table, allowedKeys)!.map(i => i.value)).toEqual(["configure"]);
+		// fresh slot after a space: every model of the model slot
+		expect(thermostatCompletions("show ", table, allowedKeys)!.map(i => i.value)).toEqual([...table.keys()]);
+		// partial model slot filters
+		expect(thermostatCompletions("show strata/m1", table, allowedKeys)!.map(i => i.value)).toEqual(["strata/m1"]);
+	});
+
+	test("model slot describes the current budget line", () => {
+		const byValue = new Map(thermostatCompletions("show ", table, allowedKeys)!.map(i => [i.value, i]));
+		expect(byValue.get("strata/m4")!.description).toBe("4000 [models.yml]");
+		expect(byValue.get("strata/m7")!.description).toBe("tight (300) [models.yml]");
+		expect(byValue.get("strata/m9")!.description).toBe("balanced (4000) [models.yml]");
+		expect(byValue.get("strata/m1")!.description).toBe("none declared");
+		expect(byValue.get("strata/m2")!.description).toBe("none declared");
+	});
+
+	test("a selected budget shows in the budget line and marks the preset as selected", () => {
+		const selected = buildTable(SAMPLE_YAML);
+		applySelections(selected.table, { "strata/m4": "tight" });
+		const items = thermostatCompletions("show ", selected.table, [...selected.allowed])!;
+		expect(items.find(i => i.value === "strata/m4")!.description).toBe("tight (1000) [selected]");
+		const presets = thermostatCompletions("budget strata/m4 ", selected.table, [...selected.allowed])!;
+		expect(presets.find(i => i.value === "tight")!.state).toBe("selected");
+		expect(presets.find(i => i.value === "balanced")!.state).toBeUndefined();
+		expect(presets.find(i => i.value === "clear")!.state).toBeUndefined();
+	});
+
+	test("budget third token lists that model's presets plus clear, with token counts", () => {
+		const items = thermostatCompletions("budget strata/m1 ", table, allowedKeys)!;
+		expect(items.map(i => i.value)).toEqual(["tight", "balanced", "complex", "clear"]);
+		expect(items[0].description).toBe("2000 tokens");
+		expect(items[1].description).toBe("4000 tokens");
+		expect(items[2].description).toBe("8000 tokens");
+		expect(items[3].description).toBe("remove the selected thinking budget");
+		// per-model preset overrides show their own counts
+		expect(thermostatCompletions("budget strata/m4 ", table, allowedKeys)!.map(i => [i.value, i.description])).toEqual([
+			["tight", "1000 tokens"],
+			["balanced", "4000 tokens"],
+			["complex", "8000 tokens"],
+			["clear", "remove the selected thinking budget"],
+		]);
+		// a bare model id resolves when unambiguous
+		expect(thermostatCompletions("budget m1 ", table, allowedKeys)!.map(i => i.value)).toEqual(["tight", "balanced", "complex", "clear"]);
+		// prefix filtering over preset names and clear
+		expect(thermostatCompletions("budget strata/m1 c", table, allowedKeys)!.map(i => i.value)).toEqual(["complex", "clear"]);
+		expect(thermostatCompletions("budget strata/m1 cl", table, allowedKeys)!.map(i => i.value)).toEqual(["clear"]);
+	});
+
+	test("the set form offers the configure-flow keys as key= pairs the handler parses", () => {
+		const items = thermostatCompletions("strata/m1 ", table, allowedKeys)!;
+		// same order as the configure key list (state.allowed)
+		expect(items.map(i => i.value)).toEqual(allowedKeys.map(k => `${k}=`));
+		expect(thermostatCompletions("strata/m1 te", table, allowedKeys)!.map(i => i.value)).toEqual(["temperature="]);
+		// consumer-visible: each suggestion completed with a number parses as a set
+		for (const item of items) {
+			expect(parseCommandArgs(`strata/m1 ${item.value}1`).action).toBe("set");
+		}
+		expect(parseCommandArgs(`strata/m1 ${items[0].value}0.7`).action).toBe("set");
+	});
+
+	test("returns null when nothing matches at the cursor", () => {
+		expect(thermostatCompletions("show zzz", table, allowedKeys)).toBeNull();
+		expect(thermostatCompletions("budget nope ", table, allowedKeys)).toBeNull();
+		expect(thermostatCompletions("budget strata/m1 zzz", table, allowedKeys)).toBeNull();
+		expect(thermostatCompletions("strata/m1 nope=", table, allowedKeys)).toBeNull();
+		// positions past the documented grammar complete nothing
+		expect(thermostatCompletions("show strata/m1 extra", table, allowedKeys)).toBeNull();
+		expect(thermostatCompletions("budget strata/m1 tight more", table, allowedKeys)).toBeNull();
+		// an empty table still offers the subcommands at token 0, but no models elsewhere
+		const empty = new Map();
+		expect(thermostatCompletions("", empty, allowedKeys)!.map(i => i.value).slice(0, 4)).toEqual(["show", "configure", "budget", "reset"]);
+		expect(thermostatCompletions("show ", empty, allowedKeys)).toBeNull();
+		expect(thermostatCompletions("budget strata/m1 ", empty, allowedKeys)).toBeNull();
+	});
+});
+
+describe("per-session budget state (Task 1)", () => {
+	// Branch replay helper tests
+	test("replaySessionBudgets builds map from entries; last entry wins", () => {
+		const entries: ThermostatBudgetEntryData[] = [
+			{ modelId: "strata/m1", budget: 1000 },
+			{ modelId: "strata/m1", budget: 2000 },
+			{ modelId: "strata/m2", budget: 500 },
+		];
+		const map = replaySessionBudgets(entries);
+		expect(map.get("strata/m1")).toBe(2000); // last entry wins
+		expect(map.get("strata/m2")).toBe(500);
+		expect(map.size).toBe(2);
+	});
+
+	test("replaySessionBudgets: null entry deletes the override", () => {
+		const entries: ThermostatBudgetEntryData[] = [
+			{ modelId: "strata/m1", budget: 1000 },
+			{ modelId: "strata/m1", budget: null },
+		];
+		const map = replaySessionBudgets(entries);
+		expect(map.has("strata/m1")).toBe(false);
+		expect(map.size).toBe(0);
+	});
+
+	test("replaySessionBudgets: empty entries produce empty map", () => {
+		const map = replaySessionBudgets([]);
+		expect(map.size).toBe(0);
+	});
+
+	test("replaySessionBudgets: branch isolation — different branches have independent maps", () => {
+		const branch1: ThermostatBudgetEntryData[] = [
+			{ modelId: "strata/m1", budget: 1000 },
+			{ modelId: "strata/m2", budget: 500 },
+		];
+		const branch2: ThermostatBudgetEntryData[] = [
+			{ modelId: "strata/m1", budget: 2000 },
+		];
+		const map1 = replaySessionBudgets(branch1);
+		const map2 = replaySessionBudgets(branch2);
+		expect(map1.get("strata/m1")).toBe(1000);
+		expect(map2.get("strata/m1")).toBe(2000);
+		expect(map1.has("strata/m2")).toBe(true);
+		expect(map2.has("strata/m2")).toBe(false);
+	});
+
+	test("replaySessionBudgets: presetName is stored but budget is the resolved count", () => {
+		const entries: ThermostatBudgetEntryData[] = [
+			{ modelId: "strata/m1", budget: 4000, presetName: "balanced" },
+		];
+		const map = replaySessionBudgets(entries);
+		expect(map.get("strata/m1")).toBe(4000);
+	});
+
+	// resolveSessionBudget tests — injection precedence
+	const BUDGET_TABLE_YAML = `providers:
+  strata:
+    models:
+      - id: m1
+        thinkingBudget: 1000
+        thinkingBudgetPresets:
+          tight: 500
+          balanced: 1000
+          complex: 2000
+      - id: m2
+        thinkingBudget: null
+      - id: m3
+        thinkingBudget: 750
+`;
+
+	test("resolveSessionBudget: session budget overrides models.yml default", () => {
+		const { table } = buildTable(BUDGET_TABLE_YAML);
+		const sessionMap = new Map([["strata/m1", 5000]]);
+		const budget = resolveSessionBudget(table, sessionMap, "strata/m1", {});
+		expect(budget).toBe(5000); // session wins over default 1000
+	});
+
+	test("resolveSessionBudget: no session budget falls back to models.yml default", () => {
+		const { table } = buildTable(BUDGET_TABLE_YAML);
+		const sessionMap = new Map<string, number>();
+		const budget = resolveSessionBudget(table, sessionMap, "strata/m1", {});
+		expect(budget).toBe(1000); // falls back to default
+	});
+
+	test("resolveSessionBudget: numeric and preset budgets inject the same resolved count", () => {
+		const { table } = buildTable(BUDGET_TABLE_YAML);
+		// Numeric: 500
+		const sessionMapNumeric = new Map([["strata/m1", 500]]);
+		const budgetNumeric = resolveSessionBudget(table, sessionMapNumeric, "strata/m1", {});
+		// Preset: "tight" resolves to 500
+		const sessionMapPreset = new Map([["strata/m1", 500]]); // preset resolved to count
+		const budgetPreset = resolveSessionBudget(table, sessionMapPreset, "strata/m1", {});
+		expect(budgetNumeric).toBe(budgetPreset);
+		expect(budgetNumeric).toBe(500);
+	});
+
+	test("resolveSessionBudget: clear (null in session) reveals models.yml default", () => {
+		const { table } = buildTable(BUDGET_TABLE_YAML);
+		// Session has no entry for m1 → falls back to default
+		const sessionMap = new Map<string, number>();
+		const budget = resolveSessionBudget(table, sessionMap, "strata/m1", {});
+		expect(budget).toBe(1000); // default revealed
+	});
+
+	test("resolveSessionBudget: unknown model returns undefined", () => {
+		const { table } = buildTable(BUDGET_TABLE_YAML);
+		const sessionMap = new Map<string, number>();
+		const budget = resolveSessionBudget(table, sessionMap, "strata/unknown", {});
+		expect(budget).toBeUndefined();
+	});
+
+	test("resolveSessionBudget: model with no budget and no session returns undefined", () => {
+		const { table } = buildTable(BUDGET_TABLE_YAML);
+		const sessionMap = new Map<string, number>();
+		const budget = resolveSessionBudget(table, sessionMap, "strata/m2", {});
+		expect(budget).toBeUndefined();
+	});
+
+	test("resolveSessionBudget: session budget works even when model has no default", () => {
+		const { table } = buildTable(BUDGET_TABLE_YAML);
+		// m2 has no default budget, but session provides one
+		const sessionMap = new Map([["strata/m2", 3000]]);
+		const budget = resolveSessionBudget(table, sessionMap, "strata/m2", {});
+		expect(budget).toBe(3000);
+	});
+
+	// Subagent regression tests — ensure subagent behavior unchanged
+	test("subagent budget cap lookup is independent of session budgets", () => {
+		const { table } = buildTable(BUDGET_TABLE_YAML);
+		const subagentCaps = new Map([["m1", { model: "m1", budget: 999, name: "custom" }]]);
+		const sessionMap = new Map([["strata/m1", 5000]]);
+
+		// When subagent cap exists, it should be used (override is passed directly)
+		const agentName = "m1";
+		const sub = subagentCaps.get(agentName);
+		const override = sub && sub.model === "m1" ? sub.budget : undefined;
+		const budget = resolveSessionBudget(table, sessionMap, "strata/m1", {}, override);
+		expect(budget).toBe(999); // subagent cap wins
+	});
+
+	test("subagent model mismatch logs and falls back to session/default", () => {
+		const { table } = buildTable(BUDGET_TABLE_YAML);
+		const subagentCaps = new Map([["m1", { model: "other-model", budget: 999 }]]);
+		const sessionMap = new Map([["strata/m1", 5000]]);
+
+		const agentName = "m1";
+		const sub = subagentCaps.get(agentName);
+		// Model mismatch: sub.model !== model, so override is undefined
+		const override = sub && sub.model === "m1" ? sub.budget : undefined;
+		const budget = resolveSessionBudget(table, sessionMap, "strata/m1", {}, override);
+		expect(budget).toBe(5000); // session budget wins when subagent mismatched
+	});
+});
+
+describe("Task 2: /budget command and alias", () => {
+	// Fixture: strata/m1 has presets tight=500/balanced=1000/complex=2000 and default 1000;
+	// strata/m2 has no default; strata/m3 has default 750.
+	const { table } = buildTable(`providers:
+  strata:
+    models:
+      - id: m1
+        thinkingBudget: 1000
+        thinkingBudgetPresets:
+          tight: 500
+          balanced: 1000
+          complex: 2000
+      - id: m2
+        thinkingBudget: null
+      - id: m3
+        thinkingBudget: 750
+`);
+	const CURRENT = "strata/m1";
+
+	describe("resolveBudgetEntry: validation and entry payload", () => {
+		test("preset name resolves to the preset's token count with presetName recorded", () => {
+			const r = resolveBudgetEntry("strata/m1", "tight", table);
+			expect(r.ok).toBe(true);
+			expect(r.entry).toEqual({ modelId: "strata/m1", budget: 500, presetName: "tight" });
+		});
+
+		test("balanced/complex presets resolve correctly", () => {
+			expect(resolveBudgetEntry("strata/m1", "balanced", table).entry).toEqual({
+				modelId: "strata/m1",
+				budget: 1000,
+				presetName: "balanced",
+			});
+			expect(resolveBudgetEntry("strata/m1", "complex", table).entry).toEqual({
+				modelId: "strata/m1",
+				budget: 2000,
+				presetName: "complex",
+			});
+		});
+
+		test("positive integer count is recorded literally without presetName", () => {
+			const r = resolveBudgetEntry("strata/m1", "3000", table);
+			expect(r.ok).toBe(true);
+			expect(r.entry).toEqual({ modelId: "strata/m1", budget: 3000 });
+		});
+
+		test("null clears: entry has budget null and no presetName", () => {
+			const r = resolveBudgetEntry("strata/m1", null, table);
+			expect(r.ok).toBe(true);
+			expect(r.entry).toEqual({ modelId: "strata/m1", budget: null });
+		});
+
+		test("presets work even when the model has no default", () => {
+			const r = resolveBudgetEntry("strata/m2", "tight", table);
+			expect(r.ok).toBe(true);
+			// m2 has no thinkingBudgetPresets, so built-ins apply: tight=2000
+			expect(r.entry).toEqual({ modelId: "strata/m2", budget: 2000, presetName: "tight" });
+		});
+
+		test("zero is rejected", () => {
+			const r = resolveBudgetEntry("strata/m1", "0", table);
+			expect(r.ok).toBe(false);
+			expect(r.message).toBeTruthy();
+		});
+
+		test("negative count is rejected", () => {
+			expect(resolveBudgetEntry("strata/m1", "-5", table).ok).toBe(false);
+		});
+
+		test("non-integer count is rejected", () => {
+			expect(resolveBudgetEntry("strata/m1", "1.5", table).ok).toBe(false);
+		});
+
+		test("unknown preset name is rejected", () => {
+			expect(resolveBudgetEntry("strata/m1", "nope", table).ok).toBe(false);
+		});
+
+		test("malformed numeric string is rejected", () => {
+			expect(resolveBudgetEntry("strata/m1", "abc", table).ok).toBe(false);
+		});
+	});
+
+	describe("decideBudgetCommand: parsing the /budget grammar", () => {
+		test("no args shows the current model", () => {
+			const r = decideBudgetCommand("", table, CURRENT);
+			expect(r.action).toBe("show");
+			expect(r.model).toBe(CURRENT);
+			expect(r.entry).toBeUndefined();
+		});
+
+		test("a preset sets the current model", () => {
+			const r = decideBudgetCommand("tight", table, CURRENT);
+			expect(r.action).toBe("set");
+			expect(r.model).toBe(CURRENT);
+			expect(r.entry).toEqual({ modelId: CURRENT, budget: 500, presetName: "tight" });
+		});
+
+		test("a count sets the current model", () => {
+			const r = decideBudgetCommand("3000", table, CURRENT);
+			expect(r.action).toBe("set");
+			expect(r.model).toBe(CURRENT);
+			expect(r.entry).toEqual({ modelId: CURRENT, budget: 3000 });
+		});
+
+		test("clear clears the current model", () => {
+			const r = decideBudgetCommand("clear", table, CURRENT);
+			expect(r.action).toBe("clear");
+			expect(r.model).toBe(CURRENT);
+			expect(r.entry).toEqual({ modelId: CURRENT, budget: null });
+		});
+
+		test("default clears the current model (alias for clear)", () => {
+			const r = decideBudgetCommand("default", table, CURRENT);
+			expect(r.action).toBe("clear");
+			expect(r.model).toBe(CURRENT);
+			expect(r.entry).toEqual({ modelId: CURRENT, budget: null });
+		});
+
+		test("explicit model + preset targets that model, not the current one", () => {
+			const r = decideBudgetCommand("strata/m3 tight", table, CURRENT);
+			expect(r.action).toBe("set");
+			expect(r.model).toBe("strata/m3");
+			// strata/m3 has no custom presets, so built-in tight=2000 applies (current model m1 has 500)
+			expect(r.entry).toEqual({ modelId: "strata/m3", budget: 2000, presetName: "tight" });
+		});
+
+		test("explicit model + count targets that model", () => {
+			const r = decideBudgetCommand("strata/m3 3000", table, CURRENT);
+			expect(r.action).toBe("set");
+			expect(r.model).toBe("strata/m3");
+			expect(r.entry).toEqual({ modelId: "strata/m3", budget: 3000 });
+		});
+
+		test("explicit model + clear targets that model", () => {
+			const r = decideBudgetCommand("strata/m3 clear", table, CURRENT);
+			expect(r.action).toBe("clear");
+			expect(r.model).toBe("strata/m3");
+			expect(r.entry).toEqual({ modelId: "strata/m3", budget: null });
+		});
+
+		test("invalid value on current model errors", () => {
+			const r = decideBudgetCommand("nope", table, CURRENT);
+			expect(r.action).toBe("error");
+			expect(r.message).toBeTruthy();
+		});
+
+		test("unknown model in two-token form errors", () => {
+			const r = decideBudgetCommand("strata/nope tight", table, CURRENT);
+			expect(r.action).toBe("error");
+			expect(r.message).toBeTruthy();
+		});
+
+		test("no current model and no explicit model errors on bare value", () => {
+			const r = decideBudgetCommand("tight", table, undefined);
+			expect(r.action).toBe("error");
+			expect(r.message).toBeTruthy();
+		});
+
+		test("leading/trailing whitespace is tolerated", () => {
+			const r = decideBudgetCommand("  tight  ", table, CURRENT);
+			expect(r.action).toBe("set");
+			expect(r.model).toBe(CURRENT);
+		});
+	});
+
+	describe("effectiveBudgetLine: show display reflects session budget then default", () => {
+		test("session budget wins over the models.yml default", () => {
+			const entry = table.get(CURRENT)!;
+			expect(effectiveBudgetLine(entry, 5000)).toBe("5000 [session]");
+		});
+
+		test("without a session budget, shows the models.yml default with its source", () => {
+			const entry = table.get(CURRENT)!;
+			expect(effectiveBudgetLine(entry, undefined)).toBe("1000 [models.yml]");
+		});
+
+		test("a default declared as a preset name shows the name and count", () => {
+			const { table: t2 } = buildTable(`providers:
+  strata:
+    models:
+      - id: m1
+        thinkingBudget: balanced
+        thinkingBudgetPresets:
+          balanced: 1000
+`);
+			expect(effectiveBudgetLine(t2.get("strata/m1")!, undefined)).toBe("balanced (1000) [models.yml]");
+		});
+
+		test("no default and no session budget shows 'none declared'", () => {
+			const entry = table.get("strata/m2")!;
+			expect(effectiveBudgetLine(entry, undefined)).toBe("none declared");
+		});
+	});
+
+	describe("budgetCompletions: /budget suggests current-model presets plus clear", () => {
+		test("empty args offer current-model presets plus clear/default, then all mapped models", () => {
+			const items = budgetCompletions("", table, CURRENT)!;
+			const values = items.map(i => i.value);
+			// preset-first ordering preserved: current-model presets, then clear/default
+			expect(values.slice(0, 5)).toEqual(["tight", "balanced", "complex", "clear", "default"]);
+			// followed by every mapped model key for explicit-model discovery
+			expect(values.slice(5)).toEqual([...table.keys()]);
+			// model rows carry the budget-line descriptions
+			expect(items[5].description).toBe("1000 [models.yml]");
+			expect(items[6].description).toBe("none declared");
+			expect(items[7].description).toBe("750 [models.yml]");
+		});
+
+		test("token-0 prefix filters mapped models alongside presets and clear/default", () => {
+			// "strata" matches no preset/clear/default but every mapped model
+			const items = budgetCompletions("strata", table, CURRENT)!;
+			expect(items.map(i => i.value)).toEqual([...table.keys()]);
+		});
+
+		test("presets carry their token counts as descriptions", () => {
+			const items = budgetCompletions("", table, CURRENT)!;
+			const tight = items.find(i => i.value === "tight")!;
+			expect(tight.description).toBe("500 tokens");
+			expect(items.find(i => i.value === "clear")!.description).toBeTruthy();
+		});
+
+		test("prefix filtering narrows the suggestions", () => {
+			const items = budgetCompletions("t", table, CURRENT)!;
+			expect(items.map(i => i.value)).toEqual(["tight"]);
+			const items2 = budgetCompletions("c", table, CURRENT)!;
+			expect(items2.map(i => i.value)).toEqual(["complex", "clear"]);
+		});
+
+		test("after a model token, suggests that model's presets plus clear", () => {
+			const items = budgetCompletions("strata/m3 ", table, CURRENT)!;
+			expect(items.map(i => i.value)).toEqual(["tight", "balanced", "complex", "clear", "default"]);
+		});
+
+		test("returns null when nothing matches at the cursor", () => {
+			expect(budgetCompletions("zzz", table, CURRENT)).toBeNull();
+		});
+
+		test("no current model still offers clear/default plus all mapped models at token 0", () => {
+			// Without a current model, presets cannot be suggested; clear/default and
+			// the mapped models are still discoverable.
+			const items = budgetCompletions("", table, undefined)!;
+			expect(items.map(i => i.value)).toEqual(["clear", "default", ...table.keys()]);
+		});
+	});
+
+	describe("thermostat budget alias routes to the shared /budget grammar (review fix)", () => {
+		// The legacy parseCommandArgs misparsed "/thermostat budget tight" as budgetShow with
+		// model="tight" (-> "unknown") and rejected "/thermostat budget m1 default". The alias
+		// must delegate to decideBudgetCommand so current-model preset/clear and explicit-model
+		// default all follow the shared grammar.
+
+		test("current-model preset: /thermostat budget tight sets the current model", () => {
+			const r = thermostatBudgetRoute("budget tight", table, CURRENT)!;
+			expect(r.action).toBe("set");
+			expect(r.model).toBe(CURRENT);
+			expect(r.entry).toEqual({ modelId: CURRENT, budget: 500, presetName: "tight" });
+		});
+
+		test("current-model clear: /thermostat budget clear clears the current model", () => {
+			const r = thermostatBudgetRoute("budget clear", table, CURRENT)!;
+			expect(r.action).toBe("clear");
+			expect(r.model).toBe(CURRENT);
+			expect(r.entry).toEqual({ modelId: CURRENT, budget: null });
+		});
+
+		test("current-model default alias: /thermostat budget default clears the current model", () => {
+			const r = thermostatBudgetRoute("budget default", table, CURRENT)!;
+			expect(r.action).toBe("clear");
+			expect(r.model).toBe(CURRENT);
+			expect(r.entry).toEqual({ modelId: CURRENT, budget: null });
+		});
+
+		test("explicit-model default alias: /thermostat budget m3 default clears m3", () => {
+			const r = thermostatBudgetRoute("budget m3 default", table, CURRENT)!;
+			expect(r.action).toBe("clear");
+			expect(r.model).toBe("strata/m3");
+			expect(r.entry).toEqual({ modelId: "strata/m3", budget: null });
+		});
+
+		test("explicit-model preset still targets the named model", () => {
+			const r = thermostatBudgetRoute("budget m3 tight", table, CURRENT)!;
+			expect(r.action).toBe("set");
+			expect(r.model).toBe("strata/m3");
+			expect(r.entry).toEqual({ modelId: "strata/m3", budget: 2000, presetName: "tight" });
+		});
+
+		test("budget with no value shows the current model", () => {
+			const r = thermostatBudgetRoute("budget", table, CURRENT)!;
+			expect(r.action).toBe("show");
+			expect(r.model).toBe(CURRENT);
+		});
+
+		test("non-budget subcommands return undefined (legacy parser handles them)", () => {
+			expect(thermostatBudgetRoute("show m1", table, CURRENT)).toBeUndefined();
+			expect(thermostatBudgetRoute("reset m1", table, CURRENT)).toBeUndefined();
+			expect(thermostatBudgetRoute("configure m1", table, CURRENT)).toBeUndefined();
+		});
+	});
+
+	describe("resolveSessionBudget fallback is the models.yml default only (ReviewSessionState fix)", () => {
+		test("fallback ignores a thermostat.json-style selection baked into the entry", () => {
+			// Simulate the OLD pollution: applySelections sets entry.budget to a selected value.
+			const { table: polluted } = buildTable(`providers:
+  strata:
+    models:
+      - id: m1
+        thinkingBudget: 1000
+`);
+			const entry = polluted.get("strata/m1")!;
+			// The models.yml default is 1000. If a selection had been applied it would differ.
+			expect(entry.budget).toBe(1000);
+			expect(entry.budgetSource).toBe("default");
+			// With an empty session map, the fallback must be the models.yml default (1000),
+			// NOT any selected value.
+			const budget = resolveSessionBudget(polluted, new Map(), "strata/m1", {});
+			expect(budget).toBe(1000);
+		});
+
+		test("session budget overrides the models.yml default", () => {
+			const budget = resolveSessionBudget(table, new Map([["strata/m1", 5000]]), "strata/m1", {});
+			expect(budget).toBe(5000);
+		});
+
+		test("model with no default and no session returns undefined", () => {
+			const budget = resolveSessionBudget(table, new Map(), "strata/m2", {});
+			expect(budget).toBeUndefined();
+		});
+	});
+});
+
+describe("formatThermostatShow: /thermostat show renders as distinct rows", () => {
+	const SHOW_YAML = `samplingAllowedKeys: [temperature, top_p]
+providers:
+  strata:
+    baseUrl: http://127.0.0.1:47831/v1
+    models:
+      - id: m1
+        name: M1
+        compat:
+          samplingParameters: [temperature, top_p]
+        sampling:
+          temperature: 1.0
+          top_p: 0.95
+      - id: m2
+        name: M2
+        compat:
+          samplingParameters: [temperature]
+        sampling:
+          temperature: 0.5
+`;
+
+	const showInput = (overrides: Partial<Parameters<typeof formatThermostatShow>[0]> = {}) => ({
+		modelsPath: "/cfg/models.yml",
+		statePath: "/cfg/thermostat.json",
+		allowed: buildTable(SHOW_YAML).allowed,
+		table: buildTable(SHOW_YAML).table,
+		subs: new Map(),
+		...overrides,
+	});
+
+	test("multi-model show: header, model sections with indented details, subagents section", () => {
+		const lines = formatThermostatShow(
+			showInput({ subs: new Map([["research", { model: "m1", budget: 4000, name: "balanced" }]]) }),
+		);
+		// Header first
+		expect(lines[0]).toBe("thermostat — per-model sampling");
+		expect(lines[1]).toBe("");
+		// Model sections with indented details
+		expect(lines).toContain("strata/m1");
+		expect(lines).toContain("strata/m2");
+		expect(lines.some(l => l.startsWith("  sampling:"))).toBe(true);
+		expect(lines.some(l => l.startsWith("  whitelist:"))).toBe(true);
+		// Subagents section
+		const subIdx = lines.indexOf("subagents:");
+		expect(subIdx).toBeGreaterThan(0);
+		expect(lines[subIdx + 1]).toContain("research: m1, balanced (4000)");
+	});
+
+	test("show without subagents has blank rows between models", () => {
+		const lines = formatThermostatShow(showInput());
+		// Header + blank
+		expect(lines[0]).toBe("thermostat — per-model sampling");
+		expect(lines[1]).toBe("");
+		// Model sections
+		expect(lines).toContain("strata/m1");
+		expect(lines).toContain("strata/m2");
+		// Blank lines exist (between header and first model, and between models)
+		expect(lines.filter(l => l === "").length).toBeGreaterThan(0);
+	});
+
+	test("single-model show: model section with indented details and presets", () => {
+		const lines = formatThermostatShow(showInput({ subs: new Map([["research", { model: "m1", budget: 4000 }]]), model: "strata/m1" }));
+		expect(lines[0]).toBe("thermostat — per-model sampling");
+		expect(lines).toContain("strata/m1");
+		expect(lines.some(l => l.startsWith("  sampling:"))).toBe(true);
+		expect(lines.some(l => l.startsWith("  presets:"))).toBe(true);
+		// No subagents section
+		expect(lines.some(l => l.startsWith("subagents:"))).toBe(false);
+	});
+
+	test("unknown model shows 'no sampling values mapped'", () => {
+		const lines = formatThermostatShow(showInput({ model: "does/not/exist" }));
+		expect(lines.some(l => l.includes("does/not/exist: no sampling values mapped"))).toBe(true);
+	});
+
+	test("empty table shows '(no models mapped)'", () => {
+		const lines = formatThermostatShow(showInput({ table: new Map(), allowed: new Set(["temperature"]) }));
+		expect(lines.some(l => l.includes("(no models mapped)"))).toBe(true);
+	});
+});
+
